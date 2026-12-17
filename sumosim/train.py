@@ -1,4 +1,10 @@
-"""PPO training script with optional curriculum and vision self-play for JetBot Sumo."""
+"""Training script: recurrent PPO (CNN + LSTM) with curriculum and vision self-play for JetBot Sumo.
+
+The default policy is ``RecurrentPPO`` with ``CnnLstmPolicy`` (sb3-contrib): the CNN reads each
+camera frame, the LSTM keeps a memory across frames, so the bot still knows roughly where the
+opponent and the line are after they leave the field of view. ``--algo ppo`` trains the previous
+feed-forward PPO with stacked frames instead.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 import gymnasium as gym
 import numpy as np
 import torch
+from sb3_contrib import RecurrentPPO
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList, CheckpointCallback
 from stable_baselines3.common.monitor import Monitor
@@ -40,7 +47,8 @@ def make_sumo_env(
     max_steps: int,
     max_yaw_jitter_deg: float,
     dense_reward: bool,
-    symmetric_appearance: bool,
+    randomize: bool = True,
+    out_rule: str = "wheel",
 ) -> Callable[[], gym.Env]:
     """Factory function for vectorized JetBotSumoEnv instances."""
 
@@ -55,7 +63,8 @@ def make_sumo_env(
             max_steps=max_steps,
             max_yaw_jitter_deg=max_yaw_jitter_deg,
             dense_reward=dense_reward,
-            symmetric_appearance=symmetric_appearance,
+            randomize=randomize,
+            out_rule=out_rule,
         )
         env = Monitor(env)
         env.reset(seed=seed + rank)
@@ -76,9 +85,10 @@ def build_vec_env(
     max_steps: int,
     max_yaw_jitter_deg: float,
     dense_reward: bool,
-    symmetric_appearance: bool,
+    randomize: bool = True,
+    out_rule: str = "wheel",
 ) -> VecEnv:
-    """Create vectorized, frame-stacked, channel-first image VecEnv."""
+    """Create vectorized, (optionally) frame-stacked, channel-first image VecEnv."""
     env_fns = [
         make_sumo_env(
             rank=i,
@@ -91,7 +101,8 @@ def build_vec_env(
             max_steps=max_steps,
             max_yaw_jitter_deg=max_yaw_jitter_deg,
             dense_reward=dense_reward,
-            symmetric_appearance=symmetric_appearance,
+            randomize=randomize,
+            out_rule=out_rule,
         )
         for i in range(n_envs)
     ]
@@ -140,31 +151,24 @@ class SumoMetricsCallback(BaseCallback):
         if not self.outcomes:
             return
         n = len(self.outcomes)
-        win_rate = sum(1 for o in self.outcomes if o == "win") / n
-        loss_rate = sum(1 for o in self.outcomes if o == "loss") / n
-        timeout_rate = sum(1 for o in self.outcomes if o == "timeout") / n
-        contact_rate = float(np.mean(self.had_contact))
-
-        self.logger.record("sumo/win_rate", win_rate)
-        self.logger.record("sumo/loss_rate", loss_rate)
-        self.logger.record("sumo/timeout_rate", timeout_rate)
-        self.logger.record("sumo/contact_rate", contact_rate)
+        self.logger.record("sumo/win_rate", sum(1 for o in self.outcomes if o == "win") / n)
+        self.logger.record("sumo/loss_rate", sum(1 for o in self.outcomes if o == "loss") / n)
+        self.logger.record("sumo/timeout_rate", sum(1 for o in self.outcomes if o == "timeout") / n)
+        self.logger.record("sumo/contact_rate", float(np.mean(self.had_contact)))
 
 
 class SelfPlayCallback(BaseCallback):
-    """Periodically snapshots the PPO policy and updates environment opponents.
+    """Periodically snapshots the policy and updates environment opponents.
 
-    In ``self_play`` mode, saves snapshots to ``pool_dir`` every ``swap_freq``
-    timesteps and assigns each worker env either a sampled historical snapshot
-    or (with probability ``scripted_prob``) the scripted opponent to prevent
-    forgetting / strategic cycling.
+    In ``self_play`` mode, saves snapshots to ``pool_dir`` every ``swap_freq`` timesteps and
+    assigns each worker env either a sampled historical snapshot or (with probability
+    ``scripted_prob``) the mixed scripted opponent to prevent forgetting / strategic cycling.
 
-    In ``curriculum`` mode, uses **win-rate-gated progression** so the agent
-    masters each stage before facing harder opponents:
-      Stage 0 -> stationary opponent         (advance when win_rate >= 0.65)
-      Stage 1 -> scripted (strength 0.45)    (advance when win_rate >= 0.60)
-      Stage 2 -> scripted (strength 0.85)    (advance when win_rate >= 0.55)
-      Stage 3 -> vision self-play pool       (snapshot every ``swap_freq``)
+    In ``curriculum`` mode, uses **win-rate-gated progression**:
+      Stage 0 -> stationary opponent                       (advance when win_rate >= 0.65)
+      Stage 1 -> mixed scripted opponents, strength 0.5    (advance when win_rate >= 0.60)
+      Stage 2 -> mixed scripted opponents, strength 0.9    (advance when win_rate >= 0.55)
+      Stage 3 -> vision self-play pool + mixed scripted    (snapshot every ``swap_freq``)
     """
 
     STAGE_THRESHOLDS: tuple[float, float, float] = (0.65, 0.60, 0.55)
@@ -177,7 +181,7 @@ class SelfPlayCallback(BaseCallback):
         total_timesteps: int,
         swap_freq: int = 25_000,
         max_pool_size: int = 8,
-        scripted_prob: float = 0.2,
+        scripted_prob: float = 0.3,
         curriculum_window: int = 40,
         min_stage_episodes: int = 20,
         verbose: int = 1,
@@ -204,20 +208,19 @@ class SelfPlayCallback(BaseCallback):
         self._stage_outcomes.clear()
         if stage == 0:
             self.training_env.env_method("set_opponent_mode", "stationary")
-            if self.verbose:
-                print(f"[Curriculum] Step {self.num_timesteps:,} -> Stage 0: stationary opponent")
+            label = "stationary opponent"
         elif stage == 1:
-            self.training_env.env_method("set_opponent_mode", "scripted", 0.45)
-            if self.verbose:
-                print(f"[Curriculum] Step {self.num_timesteps:,} -> Stage 1: gentle scripted opponent (strength=0.45)")
+            self.training_env.env_method("set_opponent_mode", "mixed", 0.5)
+            label = "mixed scripted opponents (strength 0.5)"
         elif stage == 2:
-            self.training_env.env_method("set_opponent_mode", "scripted", 0.85)
-            if self.verbose:
-                print(f"[Curriculum] Step {self.num_timesteps:,} -> Stage 2: strong scripted opponent (strength=0.85)")
-        elif stage == 3:
+            self.training_env.env_method("set_opponent_mode", "mixed", 0.9)
+            label = "mixed scripted opponents (strength 0.9)"
+        else:
             self._last_swap_step = self.num_timesteps
-            if self.verbose:
-                print(f"[Curriculum] Step {self.num_timesteps:,} -> Stage 3: vision self-play pool")
+            label = "vision self-play pool"
+        if self.verbose:
+            print(f"[Curriculum] Step {self.num_timesteps:,} -> Stage {stage}: {label}")
+        if stage == 3:
             self._snapshot_and_assign()
 
     def _snapshot_and_assign(self) -> None:
@@ -232,7 +235,7 @@ class SelfPlayCallback(BaseCallback):
         n_envs = self.training_env.num_envs
         for idx in range(n_envs):
             if self._rng.random() < self.scripted_prob:
-                self.training_env.env_method("set_opponent_mode", "scripted", 0.85, indices=[idx])
+                self.training_env.env_method("set_opponent_mode", "mixed", 0.9, indices=[idx])
             else:
                 # 50% latest snapshot, 50% uniform from pool
                 if self._rng.random() < 0.5:
@@ -240,12 +243,7 @@ class SelfPlayCallback(BaseCallback):
                 else:
                     chosen = self._pool[int(self._rng.integers(0, len(self._pool)))]
                 self.training_env.env_method(
-                    "load_opponent_model",
-                    str(chosen),
-                    self.n_stack,
-                    False,
-                    "cpu",
-                    indices=[idx],
+                    "load_opponent_model", str(chosen), self.n_stack, False, "cpu", indices=[idx]
                 )
 
         if self.verbose > 0:
@@ -293,36 +291,45 @@ class SelfPlayCallback(BaseCallback):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train a JetBot Sumo agent with PPO (CnnPolicy).")
+    parser = argparse.ArgumentParser(description="Train a JetBot Sumo agent (recurrent PPO by default).")
+    parser.add_argument("--algo", choices=["lstm", "ppo"], default="lstm",
+                        help="lstm: RecurrentPPO with CnnLstmPolicy (memory); ppo: feed-forward PPO with frame stack")
     parser.add_argument("--stl-path", type=str, default=str(DEFAULT_STL_PATH), help="Path to JetBot_Nano.stl")
     parser.add_argument("--ramp-stl-path", type=str, default=str(DEFAULT_RAMP_STL_PATH), help="Path to front sumo ramp STL")
     parser.add_argument("--no-ramp", action="store_true", help="Disable the front sumo ramp attachment")
-    parser.add_argument("--total-timesteps", type=int, default=300_000, help="Total PPO training timesteps")
-    parser.add_argument("--n-envs", type=int, default=4, help="Number of parallel environments")
+    parser.add_argument("--total-timesteps", type=int, default=2_000_000, help="Total training timesteps")
+    parser.add_argument("--n-envs", type=int, default=8, help="Number of parallel environments")
     parser.add_argument("--img-size", type=int, default=84, help="Square camera observation resolution (pixels)")
-    parser.add_argument("--n-stack", type=int, default=4, help="Number of stacked camera frames for velocity cues")
-    parser.add_argument("--max-steps", type=int, default=300, help="Maximum control steps per episode")
+    parser.add_argument("--n-stack", type=int, default=None, help="Stacked frames (default: 1 for lstm, 4 for ppo)")
+    parser.add_argument("--lstm-hidden", type=int, default=256, help="LSTM hidden units")
+    parser.add_argument("--max-steps", type=int, default=300, help="Maximum control steps per episode (20 per second)")
     parser.add_argument(
         "--mode",
         type=str,
         default="curriculum",
-        choices=["stationary", "random", "scripted", "self_play", "curriculum"],
+        choices=["stationary", "random", "scripted", "mixed", "self_play", "curriculum"],
         help="Training opponent schedule",
     )
     parser.add_argument("--opponent-strength", type=float, default=0.85, help="Scripted opponent speed scale")
-    parser.add_argument("--swap-freq", type=int, default=25_000, help="Self-play snapshot interval (timesteps)")
+    parser.add_argument("--swap-freq", type=int, default=50_000, help="Self-play snapshot interval (timesteps)")
     parser.add_argument("--max-yaw-jitter", type=float, default=40.0, help="Initial yaw randomization (+/- deg)")
+    parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel",
+                        help="When a bot is out: a drive wheel beyond the line (default), its centre, or all contacts")
+    parser.add_argument("--no-randomize", action="store_true", help="Disable domain randomisation (nominal robot and scene)")
     parser.add_argument("--sparse-reward", action="store_true", help="Disable dense shaping rewards")
-    parser.add_argument("--n-steps", type=int, default=512, help="PPO rollout steps per env")
-    parser.add_argument("--batch-size", type=int, default=128, help="PPO minibatch size")
-    parser.add_argument("--n-epochs", type=int, default=4, help="PPO optimization epochs per update")
+    parser.add_argument("--n-steps", type=int, default=256, help="Rollout steps per env")
+    parser.add_argument("--batch-size", type=int, default=256, help="Minibatch size")
+    parser.add_argument("--n-epochs", type=int, default=4, help="Optimization epochs per update")
     parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate")
     parser.add_argument("--ent-coef", type=float, default=0.005, help="Entropy bonus coefficient")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", type=str, default="auto", help="PyTorch device ('auto', 'cpu', 'cuda')")
-    parser.add_argument("--save-dir", type=str, default="runs/ppo_sumo", help="Output directory for checkpoints & logs")
-    parser.add_argument("--resume", type=str, default=None, help="Path to existing PPO .zip checkpoint to resume")
-    return parser.parse_args()
+    parser.add_argument("--save-dir", type=str, default="runs/sumo_lstm", help="Output directory for checkpoints & logs")
+    parser.add_argument("--resume", type=str, default=None, help="Checkpoint .zip to continue training from")
+    args = parser.parse_args()
+    if args.n_stack is None:
+        args.n_stack = 1 if args.algo == "lstm" else 4
+    return args
 
 
 def main() -> None:
@@ -335,11 +342,12 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     initial_opp_mode = "stationary" if args.mode == "curriculum" else (
-        "scripted" if args.mode == "self_play" else args.mode
+        "mixed" if args.mode == "self_play" else args.mode
     )
 
     ramp_path = None if args.no_ramp else args.ramp_stl_path
-    print(f"Building {args.n_envs}x JetBotSumoEnv ({args.img_size}x{args.img_size} RGB, n_stack={args.n_stack}, ramp={ramp_path is not None})...")
+    print(f"Building {args.n_envs}x JetBotSumoEnv ({args.img_size}x{args.img_size} RGB, n_stack={args.n_stack}, "
+          f"algo={args.algo}, randomize={not args.no_randomize}, ramp={ramp_path is not None})...")
     vec_env = build_vec_env(
         n_envs=args.n_envs,
         seed=args.seed,
@@ -352,25 +360,33 @@ def main() -> None:
         max_steps=args.max_steps,
         max_yaw_jitter_deg=args.max_yaw_jitter,
         dense_reward=not args.sparse_reward,
-        symmetric_appearance=True,
+        randomize=not args.no_randomize,
+        out_rule=args.out_rule,
     )
 
-    policy_kwargs = dict(
-        features_extractor_kwargs=dict(features_dim=256),
-        net_arch=dict(pi=[128, 128], vf=[128, 128]),
-    )
-
-    if args.resume:
-        print(f"Resuming PPO model from: {args.resume}")
-        model = PPO.load(
-            args.resume,
-            env=vec_env,
-            device=args.device,
-            tensorboard_log=str(tb_dir),
+    algo_cls = RecurrentPPO if args.algo == "lstm" else PPO
+    if args.algo == "lstm":
+        policy = "CnnLstmPolicy"
+        policy_kwargs = dict(
+            features_extractor_kwargs=dict(features_dim=256),
+            lstm_hidden_size=args.lstm_hidden,
+            n_lstm_layers=1,
+            enable_critic_lstm=True,
+            net_arch=dict(pi=[128], vf=[128]),
         )
     else:
-        model = PPO(
-            policy="CnnPolicy",
+        policy = "CnnPolicy"
+        policy_kwargs = dict(
+            features_extractor_kwargs=dict(features_dim=256),
+            net_arch=dict(pi=[128, 128], vf=[128, 128]),
+        )
+
+    if args.resume:
+        print(f"Resuming {algo_cls.__name__} model from: {args.resume}")
+        model = algo_cls.load(args.resume, env=vec_env, device=args.device, tensorboard_log=str(tb_dir))
+    else:
+        model = algo_cls(
+            policy=policy,
             env=vec_env,
             learning_rate=args.lr,
             n_steps=args.n_steps,
@@ -389,14 +405,14 @@ def main() -> None:
             verbose=1,
         )
 
-    print(f"PPO initialized on device={model.device} (torch {torch.__version__})")
+    print(f"{algo_cls.__name__} initialized on device={model.device} (torch {torch.__version__})")
 
     callbacks: list[BaseCallback] = [
         SumoMetricsCallback(window_size=100),
         CheckpointCallback(
-            save_freq=max(1, 25_000 // max(1, args.n_envs)),
+            save_freq=max(1, 50_000 // max(1, args.n_envs)),
             save_path=str(ckpt_dir),
-            name_prefix="jetbot_sumo_ppo",
+            name_prefix=f"jetbot_sumo_{args.algo}",
         ),
     ]
 
@@ -419,9 +435,9 @@ def main() -> None:
             progress_bar=False,
         )
     finally:
-        final_path = save_dir / "jetbot_sumo_ppo_final.zip"
+        final_path = save_dir / f"jetbot_sumo_{args.algo}_final.zip"
         model.save(str(final_path))
-        print(f"Saved final PPO model to: {final_path}")
+        print(f"Saved final model to: {final_path}")
         vec_env.close()
 
 

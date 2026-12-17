@@ -1,8 +1,23 @@
-"""Gymnasium environment for 1v1 JetBot Sumo Wrestling."""
+"""Gymnasium environment for 1v1 JetBot Sumo in the real lab arena.
+
+What makes it realistic (values and sources in ``sumosim.realism``):
+  * arena: white line (inner diameter 1.52 m, 3.5 cm wide) on a flat glossy floor in a lab room
+    with ceiling lights, windows, benches and spectators; a bot is out as soon as a drive wheel
+    is over the line, i.e. beyond its outer edge (``out_rule``)
+  * camera: the measured fisheye, pitch and colour shading of the real JetBot camera, auto
+    exposure, motion blur and noise (``sumosim.fisheye``)
+  * drive: actions are motor duties in [-1, 1] exactly like on the real bot; DC motor model with
+    battery voltage, motor spread, and the measured command -> image latency
+  * domain randomisation per episode: battery, motor speed and torque, masses, centre of mass,
+    wheel and body friction, latency, camera intrinsics and pose, image look, room, people,
+    floor markings, opponent body type and colours
+"""
 
 from __future__ import annotations
 
+import math
 import os
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +30,7 @@ import numpy as np
 from gymnasium import spaces
 from PIL import Image, ImageDraw
 
+from sumosim.fisheye import FisheyeCamera, pinhole_layout
 from sumosim.opponents import (
     BotState,
     OpponentController,
@@ -22,20 +38,67 @@ from sumosim.opponents import (
     RandomOpponent,
     ScriptedSumoOpponent,
     StationaryOpponent,
+    load_policy,
+    make_mixed_opponent,
 )
-from sumosim.scene import DEFAULT_RAMP_STL_PATH, DEFAULT_STL_PATH, RING_RADIUS, build_sumo_mjcf
+from sumosim.realism import CAMERA_POS, MOTOR_REF_VOLTAGE, Realism
+from sumosim.scene import (
+    DEFAULT_RAMP_STL_PATH,
+    DEFAULT_STL_PATH,
+    HIDDEN_POS,
+    N_CABLES,
+    N_CROSSES,
+    N_SEATED,
+    N_STANDING,
+    N_TAPES,
+    OPPONENT_LOOKS,
+    RING_RADIUS,
+    build_sumo_mjcf,
+)
+
+WHEEL_MASS = 0.03
+BASE_INERTIA = np.array([0.0022, 0.0026, 0.0032])   # chassis inertia for 0.79 kg
+LOOK_GROUPS = ("jetbot", "ram", "shell", "lowbot")
+COM = {"jetbot_ram": (0.024, 0.040), "jetbot": (0.008, 0.040), "shell": (0.0, 0.055), "lowbot": (0.0, 0.035)}
+
+# colour palettes for the randomised look (RGB 0..1)
+GREENS = [(0.36, 0.72, 0.24), (0.30, 0.65, 0.20), (0.45, 0.78, 0.30), (0.25, 0.55, 0.22)]
+RAM_COLOURS = [(0.12, 0.12, 0.13), (0.25, 0.25, 0.27), (0.85, 0.85, 0.85), (0.80, 0.20, 0.15),
+               (0.15, 0.30, 0.75), (0.90, 0.55, 0.10), (0.30, 0.65, 0.25), (0.90, 0.85, 0.20)]
+SHIRTS = [(0.08, 0.08, 0.09), (0.25, 0.25, 0.27), (0.12, 0.16, 0.30), (0.30, 0.32, 0.22), (0.40, 0.12, 0.14),
+          (0.65, 0.65, 0.66), (0.85, 0.85, 0.85), (0.20, 0.30, 0.45), (0.45, 0.38, 0.30)]
+PANTS = [(0.18, 0.25, 0.42), (0.25, 0.33, 0.50), (0.08, 0.08, 0.09), (0.30, 0.30, 0.32), (0.55, 0.48, 0.38)]
+SHOES = [(0.92, 0.92, 0.92)] * 7 + [(0.10, 0.10, 0.10)] * 2 + [(0.55, 0.55, 0.58)]
+SKIN = [(0.90, 0.72, 0.60), (0.80, 0.60, 0.46), (0.62, 0.45, 0.33), (0.42, 0.30, 0.22)]
+CHAIRS = [(0.08, 0.08, 0.09), (0.20, 0.20, 0.22), (0.15, 0.20, 0.35)]
+
+
+def _yaw_quat(yaw: float) -> np.ndarray:
+    return np.array([math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)])
+
+
+def camera_quat(pitch: float, roll: float) -> np.ndarray:
+    """Quaternion of a MuJoCo camera (looks along -Z, +Y up) on a body with +X forward, +Z up."""
+    fwd = np.array([math.cos(pitch), 0.0, -math.sin(pitch)])
+    up = np.array([math.sin(pitch), 0.0, math.cos(pitch)])
+    right = np.array([0.0, -1.0, 0.0])
+    right, up = right * math.cos(roll) + up * math.sin(roll), up * math.cos(roll) - right * math.sin(roll)
+    mat = np.stack([right, up, -fwd], axis=1)      # columns = camera x, y, z axes in the body frame
+    q = np.zeros(4)
+    mujoco.mju_mat2Quat(q, mat.flatten())
+    return q
 
 
 class JetBotSumoEnv(gym.Env):
-    """Two-JetBot Sumo Wrestling environment with on-board camera observations.
+    """Two-robot sumo with on-board fisheye camera observations of our bot (``bot_a``).
 
     Observation:
-        RGB camera image from ``bot_a``'s front-mounted CSI camera,
-        shape ``(img_height, img_width, 3)``, dtype ``uint8``.
+        RGB image of bot_a's camera, ``(img_height, img_width, 3)`` uint8: the real 640x480
+        frame resized to that size (see ``sumosim.fisheye.preprocess_real_frame``).
 
     Action:
-        Normalized wheel velocities ``[left_speed, right_speed]`` in ``[-1, 1]``,
-        mapped linearly to ``[-max_wheel_speed, +max_wheel_speed]`` rad/s.
+        ``[left, right]`` motor duties in ``[-1, 1]``, positive = forward, the same values the
+        real robot server takes. They reach the motors after the episode's latency.
     """
 
     metadata = {
@@ -47,11 +110,8 @@ class JetBotSumoEnv(gym.Env):
         self,
         stl_path: str | Path = DEFAULT_STL_PATH,
         ramp_stl_path: str | Path | None = DEFAULT_RAMP_STL_PATH,
-        bot_a_ramp: bool = True,
-        bot_b_ramp: bool = True,
         img_width: int = 84,
         img_height: int = 84,
-        max_wheel_speed: float = 18.0,
         frame_skip: int = 25,
         max_steps: int = 300,
         ring_radius: float = RING_RADIUS,
@@ -59,112 +119,156 @@ class JetBotSumoEnv(gym.Env):
         opponent_strength: float = 0.85,
         opponent_controller: OpponentController | None = None,
         dense_reward: bool = True,
-        symmetric_appearance: bool = True,
+        randomize: bool = True,
+        realism: Realism | None = None,
+        out_rule: str = "wheel",
         max_yaw_jitter_deg: float = 40.0,
-        camera_fovy: float = 75.0,
+        random_heading_prob: float = 0.25,
+        camera_effects: bool = True,
         render_mode: str | None = None,
         render_width: int = 640,
         render_height: int = 480,
         show_camera_insets: bool = True,
+        cast_shadows: bool = False,
     ) -> None:
         super().__init__()
 
         self.stl_path = Path(stl_path)
         if not self.stl_path.exists():
             raise FileNotFoundError(f"JetBot STL model not found at: {self.stl_path}")
-
         self.ramp_stl_path = Path(ramp_stl_path) if ramp_stl_path is not None else None
         if self.ramp_stl_path is not None and not self.ramp_stl_path.exists():
             raise FileNotFoundError(f"JetBot ramp STL model not found at: {self.ramp_stl_path}")
+        if out_rule not in ("wheel", "center", "full"):
+            raise ValueError("out_rule must be 'wheel', 'center' or 'full'")
 
         self.img_width = int(img_width)
         self.img_height = int(img_height)
-        self.max_wheel_speed = float(max_wheel_speed)
         self.frame_skip = int(frame_skip)
         self.max_steps = int(max_steps)
         self.ring_radius = float(ring_radius)
         self.dense_reward = bool(dense_reward)
-        self.symmetric_appearance = bool(symmetric_appearance)
+        self.randomize = bool(randomize)
+        self.realism = realism if realism is not None else Realism()
+        self.out_rule = out_rule
         self.max_yaw_jitter_rad = float(np.deg2rad(max_yaw_jitter_deg))
+        self.random_heading_prob = float(random_heading_prob)
+        self.camera_effects = bool(camera_effects)
         self.render_mode = render_mode
         self.render_width = int(render_width)
         self.render_height = int(render_height)
         self.show_camera_insets = bool(show_camera_insets)
 
-        # Build MuJoCo model & data
+        # pinhole render that covers every fisheye lens the randomisation can produce
+        r = self.realism
+        cam_w, cam_h, cam_fovy, _ = pinhole_layout(
+            self.img_width, self.img_height, 2, focal_max=r.focal_640[1], focal_min=r.focal_640[0],
+            k1_min=min(r.k1), principal_max=r.principal_offset_px)
         xml = build_sumo_mjcf(
             stl_path=self.stl_path,
             ramp_stl_path=self.ramp_stl_path,
-            bot_a_ramp=bot_a_ramp,
-            bot_b_ramp=bot_b_ramp,
             ring_radius=self.ring_radius,
-            symmetric_appearance=self.symmetric_appearance,
-            cast_shadows=False,
-            camera_fovy=camera_fovy,
+            camera_fovy=cam_fovy,
+            offscreen=(max(cam_w, self.render_width, 800), max(cam_h, self.render_height, 600)),
+            cast_shadows=cast_shadows,
         )
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
+        self._cache_ids()
 
-        # Cache MuJoCo IDs
-        self._bot_a_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "bot_a_chassis")
-        self._bot_b_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "bot_b_chassis")
-        self._bot_a_root_jnt = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "bot_a_root")
-        self._bot_b_root_jnt = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "bot_b_root")
-        self._bot_a_qpos_adr = int(self.model.jnt_qposadr[self._bot_a_root_jnt])
-        self._bot_b_qpos_adr = int(self.model.jnt_qposadr[self._bot_b_root_jnt])
-
-        self._act_a_left = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "bot_a_left_act")
-        self._act_a_right = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "bot_a_right_act")
-        self._act_b_left = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "bot_b_left_act")
-        self._act_b_right = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "bot_b_right_act")
-
-        # Geom ID sets for fast bot-to-bot contact detection
-        self._bot_a_geoms = {
-            gid
-            for gid in range(self.model.ngeom)
-            if (mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gid) or "").startswith("bot_a_")
+        self._cam_renderer = mujoco.Renderer(self.model, height=cam_h, width=cam_w)
+        self._scene_option = mujoco.MjvOption()
+        self._fish = {
+            "bot_a": FisheyeCamera(self.img_width, self.img_height, cam_w, cam_h, cam_fovy),
+            "bot_b": FisheyeCamera(self.img_width, self.img_height, cam_w, cam_h, cam_fovy),
         }
-        self._bot_b_geoms = {
-            gid
-            for gid in range(self.model.ngeom)
-            if (mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gid) or "").startswith("bot_b_")
-        }
-
-        # Renderers (created lazily or upfront for camera observations)
-        self._obs_renderer = mujoco.Renderer(self.model, height=self.img_height, width=self.img_width)
-        self._obs_scene_option = mujoco.MjvOption()
-        # Hide spectator-only team markers (group 1) from robot cameras for pure symmetric self-play
-        self._obs_scene_option.geomgroup[1] = 0
+        self._view_fish: FisheyeCamera | None = None
+        self._cam_geometry = (cam_w, cam_h, cam_fovy)
         self._rgb_renderer: mujoco.Renderer | None = None
         self._viewer: Any = None
 
-        # Gymnasium spaces
-        self.observation_space = spaces.Box(
-            low=0,
-            high=255,
-            shape=(self.img_height, self.img_width, 3),
-            dtype=np.uint8,
-        )
-        self.action_space = spaces.Box(
-            low=-1.0,
-            high=1.0,
-            shape=(2,),
-            dtype=np.float32,
-        )
+        self.observation_space = spaces.Box(low=0, high=255, shape=(self.img_height, self.img_width, 3), dtype=np.uint8)
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
 
-        # Opponent setup
         self._opponent: OpponentController
         if opponent_controller is not None:
             self._opponent = opponent_controller
         else:
             self._opponent = self._make_opponent(opponent_mode, opponent_strength)
 
-        # Episode tracking state
+        self.episode_params: dict[str, Any] = {}
         self._step_count = 0
         self._prev_dist = 0.0
         self._prev_opp_r = 0.0
         self._last_obs_a: np.ndarray | None = None
         self._last_obs_b: np.ndarray | None = None
+        self._queues: dict[str, deque] = {"bot_a": deque(), "bot_b": deque()}
+        self._duty = {"bot_a": np.zeros(2), "bot_b": np.zeros(2)}
+        self._latency = {"bot_a": 0.09, "bot_b": 0.09}
+        self._volt = {"bot_a": 1.0, "bot_b": 1.0}
+        self._mismatch = {"bot_a": 0.0, "bot_b": 0.0}
+
+    # ------------------------------------------------------------------
+    # Model bookkeeping
+    # ------------------------------------------------------------------
+    def _id(self, obj: mujoco.mjtObj, name: str) -> int:
+        i = mujoco.mj_name2id(self.model, obj, name)
+        if i < 0:
+            raise KeyError(name)
+        return i
+
+    def _cache_ids(self) -> None:
+        m = self.model
+        G, B = mujoco.mjtObj.mjOBJ_GEOM, mujoco.mjtObj.mjOBJ_BODY
+        self._geom_names = [mujoco.mj_id2name(m, G, g) or "" for g in range(m.ngeom)]
+        self._body = {p: self._id(B, f"{p}_chassis") for p in ("bot_a", "bot_b")}
+        self._bot_a_body_id, self._bot_b_body_id = self._body["bot_a"], self._body["bot_b"]
+        self._wheel_body = {p: (self._id(B, f"{p}_left_wheel"), self._id(B, f"{p}_right_wheel")) for p in ("bot_a", "bot_b")}
+        self._caster = {p: (self._id(G, f"{p}_front_caster"), self._id(G, f"{p}_rear_caster")) for p in ("bot_a", "bot_b")}
+        self._wheel_geom = {p: (self._id(G, f"{p}_left_wheel_col"), self._id(G, f"{p}_right_wheel_col")) for p in ("bot_a", "bot_b")}
+        root = {p: self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{p}_root") for p in ("bot_a", "bot_b")}
+        self._qpos_adr = {p: int(m.jnt_qposadr[j]) for p, j in root.items()}
+        A = mujoco.mjtObj.mjOBJ_ACTUATOR
+        self._act = {p: (self._id(A, f"{p}_left_act"), self._id(A, f"{p}_right_act")) for p in ("bot_a", "bot_b")}
+        self._cam = {p: self._id(mujoco.mjtObj.mjOBJ_CAMERA, f"{p}_cam") for p in ("bot_a", "bot_b")}
+
+        self._bot_geoms = {p: {g for g, n in enumerate(self._geom_names) if n.startswith(p + "_")} for p in ("bot_a", "bot_b")}
+        self._bot_a_geoms, self._bot_b_geoms = self._bot_geoms["bot_a"], self._bot_geoms["bot_b"]
+        self._look_geoms = {
+            p: {grp: [g for g, n in enumerate(self._geom_names) if n.startswith(f"{p}_{grp}_")] for grp in LOOK_GROUPS}
+            for p in ("bot_a", "bot_b")
+        }
+        self._body_col = {p: [g for g in self._bot_geoms[p] if m.geom_contype[g] and "wheel" not in self._geom_names[g]
+                              and "caster" not in self._geom_names[g]] for p in ("bot_a", "bot_b")}
+        self._def_rgba = m.geom_rgba.copy()
+        self._def_contype = m.geom_contype.copy()
+        self._def_conaff = m.geom_conaffinity.copy()
+        self._def_light = m.light_diffuse.copy()
+
+        # the floor's friction must not dominate (MuJoCo takes the larger of the two geoms)
+        self._floor = self._id(G, "floor")
+        m.geom_friction[self._floor, 0] = 0.05
+        self._floor_mat = self._id(mujoco.mjtObj.mjOBJ_MATERIAL, "floor_mat")
+
+        def mocap(name: str) -> int:
+            return int(m.body_mocapid[self._id(B, name)])
+
+        self._mocap_room = mocap("room")
+        self._mocap_people = [mocap(f"person{i}") for i in range(N_SEATED + N_STANDING)]
+        self._mocap_cables = [mocap(f"cable{i}") for i in range(N_CABLES)]
+        self._mocap_tapes = [mocap(f"tape{i}") for i in range(N_TAPES)]
+        self._mocap_crosses = [mocap(f"cross{i}") for i in range(N_CROSSES)]
+        self._mocap_ring2 = mocap("ring2")
+
+        def geoms_like(prefix: str, part: str) -> list[int]:
+            return [g for g, n in enumerate(self._geom_names) if n.startswith(prefix) and f"_{part}" in n]
+
+        self._person_parts = [{part: geoms_like(f"person{i}_", part) for part in ("shirt", "pants", "shoes", "skin", "chair")}
+                              for i in range(N_SEATED + N_STANDING)]
+        self._room_walls = [g for g, n in enumerate(self._geom_names) if n.startswith("room_wall")]
+        self._room_cabinets = [g for g, n in enumerate(self._geom_names) if n.startswith("room_cabinet")]
+        self._room_devices = [g for g, n in enumerate(self._geom_names) if "_dev" in n and n.startswith("room_bench")]
+        self._lines = [g for g, n in enumerate(self._geom_names) if n in ("arena_line", "ring2_line") or n.startswith("tape")]
 
     @staticmethod
     def _make_opponent(mode: str, strength: float) -> OpponentController:
@@ -175,8 +279,10 @@ class JetBotSumoEnv(gym.Env):
             return RandomOpponent()
         if mode == "scripted":
             return ScriptedSumoOpponent(strength=strength)
+        if mode == "mixed":
+            return make_mixed_opponent(strength)
         raise ValueError(
-            f"Unknown opponent_mode '{mode}'. Choose from: 'stationary', 'random', 'scripted', "
+            f"Unknown opponent_mode '{mode}'. Choose from: 'stationary', 'random', 'scripted', 'mixed', "
             f"or pass a custom opponent_controller / call load_opponent_model()."
         )
 
@@ -196,33 +302,198 @@ class JetBotSumoEnv(gym.Env):
         deterministic: bool = False,
         device: str = "cpu",
     ) -> None:
-        """Load a Stable-Baselines3 PPO checkpoint as the vision-based opponent.
-
-        Useful inside ``SubprocVecEnv.env_method`` for self-play updates.
-        """
-        from stable_baselines3 import PPO
-
-        loaded = PPO.load(str(model_path), device=device)
-        self.set_opponent(PolicyOpponent(loaded, n_stack=n_stack, deterministic=deterministic))
+        """Load a PPO or RecurrentPPO checkpoint as the vision-based opponent (self-play)."""
+        self.set_opponent(PolicyOpponent(load_policy(model_path, device=device), n_stack=n_stack, deterministic=deterministic))
 
     # ------------------------------------------------------------------
-    # State & Observation Helpers
+    # Per-episode randomisation
+    # ------------------------------------------------------------------
+    def _apply_physics(self, p: dict, rng: np.random.Generator) -> None:
+        m = self.model
+        opp_look = OPPONENT_LOOKS[p["opponent_type"]]
+        if self.ramp_stl_path is None:
+            opp_look = tuple(look for look in opp_look if look != "ram")
+        looks = {"bot_a": ("jetbot", "ram"), "bot_b": opp_look}
+        for prefix, s in (("bot_a", "a"), ("bot_b", "b")):
+            # DC motor: torque = T * ctrl - c * speed with ctrl = duty * V / 12 V
+            c = p[f"damping_{s}"]
+            torque = p[f"speed_per_volt_{s}"] * MOTOR_REF_VOLTAGE * c
+            for aid in self._act[prefix]:
+                m.actuator_gainprm[aid, 0] = torque
+                m.actuator_biasprm[aid, :3] = (0.0, 0.0, -c)
+            self._volt[prefix] = p[f"battery_{s}"] / MOTOR_REF_VOLTAGE
+            self._mismatch[prefix] = p[f"mismatch_{s}"]
+            self._latency[prefix] = p[f"latency_{s}"]
+            # mass, centre of mass, inertia
+            look_key = "jetbot_ram" if prefix == "bot_a" else p["opponent_type"]
+            mass = max(0.2, p[f"mass_{s}"] - 2 * WHEEL_MASS)
+            bid = self._body[prefix]
+            cx, cz = COM[look_key]
+            jx, jy = p[f"com_{s}"]
+            m.body_mass[bid] = mass
+            m.body_inertia[bid] = BASE_INERTIA * mass / 0.79
+            m.body_ipos[bid] = (cx + jx, jy, cz)
+            # friction
+            for g in self._wheel_geom[prefix]:
+                m.geom_friction[g, 0] = p[f"wheel_friction_{s}"]
+            for g in self._body_col[prefix]:
+                m.geom_friction[g, 0] = p["body_friction"]
+            # body type
+            for grp, gids in self._look_geoms[prefix].items():
+                on = grp in looks[prefix]
+                for g in gids:
+                    m.geom_rgba[g] = self._def_rgba[g] if on else (0, 0, 0, 0)
+                    m.geom_contype[g] = self._def_contype[g] if on else 0
+                    m.geom_conaffinity[g] = self._def_conaff[g] if on else 0
+        if self.randomize:
+            self._recolour_bots(rng)
+
+    def _set_rgb(self, gids: list[int], rgb, rng: np.random.Generator | None = None, jitter: float = 0.0) -> None:
+        c = np.asarray(rgb, float)
+        if rng is not None and jitter > 0:
+            c = c * rng.uniform(1 - jitter, 1 + jitter, 3)
+        for g in gids:
+            if self.model.geom_rgba[g, 3] > 0:
+                self.model.geom_rgba[g, :3] = np.clip(c, 0, 1)
+
+    def _recolour_bots(self, rng: np.random.Generator) -> None:
+        names = self._geom_names
+        for prefix in ("bot_a", "bot_b"):
+            look = self._look_geoms[prefix]
+            green = GREENS[rng.integers(len(GREENS))]
+            self._set_rgb([g for g in look["jetbot"] if names[g].endswith("_mesh")], green, rng, 0.08)
+            if prefix == "bot_a":   # our ram is black
+                v = rng.uniform(0.05, 0.16)
+                self._set_rgb(look["ram"], (v, v, v * 1.04), rng, 0.04)
+            else:
+                self._set_rgb(look["ram"], RAM_COLOURS[rng.integers(len(RAM_COLOURS))], rng, 0.08)
+            if prefix == "bot_b":
+                dark = rng.random() < 0.8
+                v = rng.uniform(0.05, 0.22)
+                shell_rgb = (v, v, v * 1.05) if dark else RAM_COLOURS[rng.integers(len(RAM_COLOURS))]
+                self._set_rgb(look["shell"], shell_rgb, rng, 0.06)
+                v = rng.uniform(0.04, 0.18)
+                self._set_rgb(look["lowbot"], (v, v, v), rng, 0.06)
+
+    def _apply_cameras(self, p: dict) -> None:
+        pitch, roll = math.radians(p["pitch_deg"]), math.radians(p["roll_deg"])
+        for prefix, fish in self._fish.items():
+            cid = self._cam[prefix]
+            self.model.cam_quat[cid] = camera_quat(pitch, roll)
+            self.model.cam_pos[cid] = (CAMERA_POS[0], CAMERA_POS[1], CAMERA_POS[2] + p["camera_dz"])
+            fish.set_lens(p["focal_640"], p["k1"], p["principal_dx"], p["principal_dy"])
+            fish.set_look(p)
+        if self._view_fish is not None:
+            self._view_fish.set_lens(p["focal_640"], p["k1"], p["principal_dx"], p["principal_dy"])
+            self._view_fish.set_look(p)
+
+    def _apply_scene(self, p: dict, rng: np.random.Generator) -> None:
+        """Room pose, spectators, cables and floor markings (data.mocap_*), scene colours (model)."""
+        m, d = self.model, self.data
+        R = self.ring_radius
+        hidden = np.array(HIDDEN_POS)
+        # the room around the arena
+        d.mocap_pos[self._mocap_room] = (rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), 0.0)
+        d.mocap_quat[self._mocap_room] = _yaw_quat(rng.uniform(0, 2 * np.pi))
+        m.mat_reflectance[self._floor_mat] = p["floor_reflectance"]
+        if self.randomize:
+            m.light_diffuse[:] = self._def_light * rng.uniform(0.75, 1.25)
+            m.geom_rgba[self._floor, :3] = np.clip(np.array([0.66, 0.69, 0.67]) * rng.uniform(0.8, 1.2) * rng.uniform(0.95, 1.05, 3), 0, 1)
+            wall = np.array([0.62, 0.60, 0.59]) * rng.uniform(0.85, 1.1) * rng.uniform(0.95, 1.05, 3)
+            self._set_rgb(self._room_walls, wall)
+            for g in self._room_cabinets:
+                self._set_rgb([g], np.array([0.82, 0.82, 0.80]) * rng.uniform(0.6, 1.15))
+            for g in self._room_devices:
+                self._set_rgb([g], np.array(SHIRTS[rng.integers(len(SHIRTS))]))
+            line = rng.uniform(0.88, 0.98)
+            for g in self._lines:
+                m.geom_rgba[g, :3] = (line, line, line)
+
+        # spectators: seated ones with their feet 10..60 cm outside the line, standing ones further out
+        n = p["n_people"]
+        order = rng.permutation(N_SEATED + N_STANDING)
+        placed: list[np.ndarray] = []
+        shown = 0
+        for i in order:
+            mid = self._mocap_people[i]
+            seated = i < N_SEATED
+            ok = False
+            if shown < n:
+                for _ in range(20):
+                    ang = rng.uniform(0, 2 * np.pi)
+                    rad = rng.uniform(R + 1.0, R + 2.6) if seated else rng.uniform(R + 0.45, R + 2.8)
+                    pos = np.array([rad * math.cos(ang), rad * math.sin(ang)])
+                    if all(np.linalg.norm(pos - q) > 0.8 for q in placed):
+                        ok = True
+                        break
+            if ok:
+                placed.append(pos)
+                shown += 1
+                d.mocap_pos[mid] = (pos[0], pos[1], 0.0)
+                d.mocap_quat[mid] = _yaw_quat(math.atan2(-pos[1], -pos[0]) + rng.normal(0, 0.35))
+                parts = self._person_parts[i]
+                self._set_rgb(parts["shirt"], SHIRTS[rng.integers(len(SHIRTS))], rng, 0.1)
+                self._set_rgb(parts["pants"], PANTS[rng.integers(len(PANTS))], rng, 0.1)
+                self._set_rgb(parts["shoes"], SHOES[rng.integers(len(SHOES))], rng, 0.04)
+                self._set_rgb(parts["skin"], SKIN[rng.integers(len(SKIN))], rng, 0.05)
+                self._set_rgb(parts["chair"], CHAIRS[rng.integers(len(CHAIRS))], rng, 0.1)
+            else:
+                d.mocap_pos[mid] = hidden + (i, 0, 0)
+
+        def place(mid: int, show: bool, r_lo: float, r_hi: float, k: int) -> None:
+            if not show:
+                d.mocap_pos[mid] = hidden + (0, 20 + k, 0)
+                return
+            ang = rng.uniform(0, 2 * np.pi)
+            rad = rng.uniform(r_lo, r_hi)
+            d.mocap_pos[mid] = (rad * math.cos(ang), rad * math.sin(ang), 0.0)
+            d.mocap_quat[mid] = _yaw_quat(rng.uniform(0, 2 * np.pi))
+
+        for k, mid in enumerate(self._mocap_cables):
+            place(mid, rng.random() < 0.45, R + 0.1, R + 1.2, k)
+        for k, mid in enumerate(self._mocap_tapes):
+            place(mid, rng.random() < 0.4, R + 0.6, R + 3.0, 10 + k)
+        place(self._mocap_ring2, rng.random() < 0.5, 2 * R + 0.4, 2 * R + 2.2, 30)
+        # red crosses inside the arena (start marks?), symmetric about the centre
+        ang = rng.uniform(0, np.pi)
+        rad = rng.uniform(0.18, 0.45)
+        for k, mid in enumerate(self._mocap_crosses):
+            if rng.random() < 0.7:
+                s = 1 if k == 0 else -1
+                d.mocap_pos[mid] = (s * rad * math.cos(ang), s * rad * math.sin(ang), 0.0)
+                d.mocap_quat[mid] = _yaw_quat(rng.uniform(0, np.pi / 2))
+            else:
+                d.mocap_pos[mid] = hidden + (0, 40 + k, 0)
+
+    # ------------------------------------------------------------------
+    # State & observation helpers
     # ------------------------------------------------------------------
     def _get_bot_state(self, body_id: int) -> BotState:
         pos = self.data.xpos[body_id].copy()
         xmat = self.data.xmat[body_id].reshape(3, 3)
-        # Body +X axis in world coordinates -> yaw
         yaw = float(np.arctan2(xmat[1, 0], xmat[0, 0]))
         up_z = float(xmat[2, 2])
         vel = self.data.cvel[body_id, 3:6].copy()
         return BotState(pos=pos, yaw=yaw, vel=vel, up_z=up_z)
 
+    def out_radius(self, prefix: str) -> float:
+        """Distance from the arena centre that decides ring-out under ``out_rule``."""
+        d = self.data
+        wheels = [float(np.linalg.norm(d.xpos[b, :2])) for b in self._wheel_body[prefix]]
+        if self.out_rule == "wheel":
+            return max(wheels)
+        if self.out_rule == "center":
+            return float(np.linalg.norm(d.xpos[self._body[prefix], :2]))
+        casters = [float(np.linalg.norm(d.geom_xpos[g, :2])) for g in self._caster[prefix]]
+        return min(wheels + casters)
+
+    def _is_out(self, prefix: str, state: BotState) -> bool:
+        return bool(self.out_radius(prefix) > self.ring_radius or state.up_z < 0.30)
+
+    # kept for callers of the previous version
     def _is_ring_out(self, state: BotState) -> bool:
-        r_xy = float(np.linalg.norm(state.pos[:2]))
-        fell_off = state.pos[2] < -0.02
-        crossed_ring = r_xy > (self.ring_radius + 0.025)
-        flipped = state.up_z < 0.30
-        return bool(fell_off or crossed_ring or flipped)
+        prefix = "bot_a" if np.allclose(state.pos, self.data.xpos[self._body["bot_a"]]) else "bot_b"
+        return self._is_out(prefix, state)
 
     def _bots_in_contact(self) -> bool:
         for i in range(self.data.ncon):
@@ -234,25 +505,47 @@ class JetBotSumoEnv(gym.Env):
                 return True
         return False
 
+    def _render_pinhole(self, prefix: str) -> np.ndarray:
+        self._cam_renderer.update_scene(self.data, camera=f"{prefix}_cam", scene_option=self._scene_option)
+        return self._cam_renderer.render()
+
+    def _observe(self, prefix: str) -> np.ndarray:
+        raw = self._render_pinhole(prefix)
+        yaw_rate = float(self.data.cvel[self._body[prefix], 2])
+        return self._fish[prefix].process(raw, yaw_rate, self.np_random, effects=self.camera_effects)
+
     def _render_camera(self, camera_name: str) -> np.ndarray:
-        self._obs_renderer.update_scene(
-            self.data, camera=camera_name, scene_option=self._obs_scene_option
-        )
-        return self._obs_renderer.render().copy()
+        return self._observe(camera_name.replace("_cam", ""))
 
     def get_opponent_obs(self) -> np.ndarray:
-        """Render and return the current RGB camera image of ``bot_b``."""
-        self._last_obs_b = self._render_camera("bot_b_cam")
+        """Render and return the current camera observation of ``bot_b``."""
+        self._last_obs_b = self._observe("bot_b")
         return self._last_obs_b
 
-    @staticmethod
-    def _yaw_to_quat(yaw: float) -> np.ndarray:
-        half = 0.5 * yaw
-        return np.array([np.cos(half), 0.0, 0.0, np.sin(half)], dtype=np.float64)
+    def camera_view(self, prefix: str = "bot_a", width: int = 320, height: int = 240, effects: bool = True) -> np.ndarray:
+        """Larger fisheye image of a bot camera, for looking at (not used for observations)."""
+        cw, ch, fovy = self._cam_geometry
+        if self._view_fish is None or (self._view_fish.out_w, self._view_fish.out_h) != (width, height):
+            self._view_fish = FisheyeCamera(width, height, cw, ch, fovy, supersample=1)
+            if self.episode_params:
+                p = self.episode_params
+                self._view_fish.set_lens(p["focal_640"], p["k1"], p["principal_dx"], p["principal_dy"])
+                self._view_fish.set_look(p)
+        raw = self._render_pinhole(prefix)
+        yaw_rate = float(self.data.cvel[self._body[prefix], 2])
+        return self._view_fish.process(raw, yaw_rate, self.np_random, effects=effects)
 
     def _set_bot_pose(self, qpos_adr: int, x: float, y: float, z: float, yaw: float) -> None:
         self.data.qpos[qpos_adr : qpos_adr + 3] = [x, y, z]
-        self.data.qpos[qpos_adr + 3 : qpos_adr + 7] = self._yaw_to_quat(yaw)
+        self.data.qpos[qpos_adr + 3 : qpos_adr + 7] = _yaw_quat(yaw)
+
+    def _write_ctrl(self) -> None:
+        for prefix in ("bot_a", "bot_b"):
+            duty = self._duty[prefix]
+            v, mm = self._volt[prefix], self._mismatch[prefix]
+            left, right = self._act[prefix]
+            self.data.ctrl[left] = float(duty[0]) * v * (1.0 + mm)
+            self.data.ctrl[right] = float(duty[1]) * v * (1.0 - mm)
 
     # ------------------------------------------------------------------
     # Gymnasium API
@@ -264,34 +557,51 @@ class JetBotSumoEnv(gym.Env):
         options: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         super().reset(seed=seed)
+        rng = self.np_random
+        options = options or {}
+
+        p = self.realism.sample(rng, self.randomize)
+        p.update(options.get("params", {}))
+        self.episode_params = p
 
         mujoco.mj_resetData(self.model, self.data)
+        self._apply_physics(p, rng)
+        mujoco.mj_setConst(self.model, self.data)
+        mujoco.mj_resetData(self.model, self.data)
+        self._apply_cameras(p)
+        # without randomisation the room still gets people, but always the same layout
+        self._apply_scene(p, rng if self.randomize else np.random.default_rng(1234))
         self._step_count = 0
 
-        # Sample randomized symmetric-ish starting positions inside the dohyo
-        base_angle = float(self.np_random.uniform(0.0, 2.0 * np.pi))
-        r_a = float(self.np_random.uniform(0.22, 0.32))
-        r_b = float(self.np_random.uniform(0.22, 0.32))
-        lat_a = float(self.np_random.uniform(-0.07, 0.07))
-        lat_b = float(self.np_random.uniform(-0.07, 0.07))
-
+        # start: roughly facing each other somewhere in the arena, sometimes in any direction
+        base_angle = float(rng.uniform(0.0, 2.0 * np.pi))
+        r_a = float(rng.uniform(0.20, 0.48))
+        r_b = float(rng.uniform(0.20, 0.48))
+        lat_a = float(rng.uniform(-0.10, 0.10))
+        lat_b = float(rng.uniform(-0.10, 0.10))
         cos_b, sin_b = np.cos(base_angle), np.sin(base_angle)
         ax = -r_a * cos_b - lat_a * sin_b
         ay = -r_a * sin_b + lat_a * cos_b
         bx = r_b * cos_b - lat_b * sin_b
         by = r_b * sin_b + lat_b * cos_b
-
-        yaw_a_ideal = float(np.arctan2(by - ay, bx - ax))
-        yaw_b_ideal = float(np.arctan2(ay - by, ax - bx))
-        yaw_a = yaw_a_ideal + float(self.np_random.uniform(-self.max_yaw_jitter_rad, self.max_yaw_jitter_rad))
-        yaw_b = yaw_b_ideal + float(self.np_random.uniform(-self.max_yaw_jitter_rad, self.max_yaw_jitter_rad))
-
-        self._set_bot_pose(self._bot_a_qpos_adr, ax, ay, 0.001, yaw_a)
-        self._set_bot_pose(self._bot_b_qpos_adr, bx, by, 0.001, yaw_b)
+        yaws = []
+        for (sx, sy), (tx, ty) in (((ax, ay), (bx, by)), ((bx, by), (ax, ay))):
+            if rng.random() < self.random_heading_prob:
+                yaws.append(float(rng.uniform(-np.pi, np.pi)))
+            else:
+                yaws.append(float(np.arctan2(ty - sy, tx - sx) + rng.uniform(-self.max_yaw_jitter_rad, self.max_yaw_jitter_rad)))
+        if "start" in options:  # ((ax, ay, yaw_a), (bx, by, yaw_b))
+            (ax, ay, ya), (bx, by, yb) = options["start"]
+            yaws = [ya, yb]
+        self._set_bot_pose(self._qpos_adr["bot_a"], ax, ay, 0.001, yaws[0])
+        self._set_bot_pose(self._qpos_adr["bot_b"], bx, by, 0.001, yaws[1])
         self.data.qvel[:] = 0.0
         self.data.ctrl[:] = 0.0
+        for prefix in ("bot_a", "bot_b"):
+            self._queues[prefix].clear()
+            self._duty[prefix] = np.zeros(2)
+            self._fish[prefix].reset()
 
-        # Settle wheels cleanly onto the dohyo
         mujoco.mj_forward(self.model, self.data)
         for _ in range(5):
             mujoco.mj_step(self.model, self.data)
@@ -303,15 +613,16 @@ class JetBotSumoEnv(gym.Env):
         self._prev_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
         self._prev_opp_r = float(np.linalg.norm(state_b.pos[:2]))
 
-        obs_a = self._render_camera("bot_a_cam")
+        obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
-        self._last_obs_b = self._render_camera("bot_b_cam") if self._opponent.uses_camera else None
+        self._last_obs_b = self._observe("bot_b") if self._opponent.uses_camera else None
 
         info = {
             "ego_pos": state_a.pos.copy(),
             "opp_pos": state_b.pos.copy(),
             "distance": self._prev_dist,
             "outcome": "ongoing",
+            "opponent_type": p["opponent_type"],
         }
         return obs_a, info
 
@@ -321,7 +632,7 @@ class JetBotSumoEnv(gym.Env):
 
         opp_obs = self._last_obs_b
         if self._opponent.uses_camera and opp_obs is None:
-            opp_obs = self._render_camera("bot_b_cam")
+            opp_obs = self._observe("bot_b")
 
         action_b = self._opponent.act(
             obs=opp_obs,
@@ -336,22 +647,26 @@ class JetBotSumoEnv(gym.Env):
         action_a: np.ndarray,
         action_b: np.ndarray,
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
-        """Advance the simulation given wheel commands for BOTH JetBots.
+        """Advance the simulation given motor duties for BOTH robots.
 
         Args:
-            action_a: ``[left, right]`` wheel speeds for ``bot_a`` in ``[-1, 1]``.
-            action_b: ``[left, right]`` wheel speeds for ``bot_b`` in ``[-1, 1]``.
+            action_a: ``[left, right]`` motor duties for ``bot_a`` in ``[-1, 1]``.
+            action_b: ``[left, right]`` motor duties for ``bot_b`` in ``[-1, 1]``.
         """
         act_a = np.clip(np.asarray(action_a, dtype=np.float32).reshape(2), -1.0, 1.0)
         act_b = np.clip(np.asarray(action_b, dtype=np.float32).reshape(2), -1.0, 1.0)
 
-        self.data.ctrl[self._act_a_left] = float(act_a[0]) * self.max_wheel_speed
-        self.data.ctrl[self._act_a_right] = float(act_a[1]) * self.max_wheel_speed
-        self.data.ctrl[self._act_b_left] = float(act_b[0]) * self.max_wheel_speed
-        self.data.ctrl[self._act_b_right] = float(act_b[1]) * self.max_wheel_speed
+        now = self.data.time
+        self._queues["bot_a"].append((now + self._latency["bot_a"], act_a.astype(np.float64)))
+        self._queues["bot_b"].append((now + self._latency["bot_b"], act_b.astype(np.float64)))
 
         in_contact = False
         for _ in range(self.frame_skip):
+            t = self.data.time + 1e-9
+            for prefix, q in self._queues.items():
+                while q and q[0][0] <= t:
+                    self._duty[prefix] = q.popleft()[1]
+            self._write_ctrl()
             mujoco.mj_step(self.model, self.data)
             if not in_contact and self._bots_in_contact():
                 in_contact = True
@@ -361,13 +676,12 @@ class JetBotSumoEnv(gym.Env):
         state_a = self._get_bot_state(self._bot_a_body_id)
         state_b = self._get_bot_state(self._bot_b_body_id)
 
-        ego_out = self._is_ring_out(state_a)
-        opp_out = self._is_ring_out(state_b)
+        ego_out = self._is_out("bot_a", state_a)
+        opp_out = self._is_out("bot_b", state_b)
 
         terminated = bool(ego_out or opp_out)
         truncated = bool((not terminated) and (self._step_count >= self.max_steps))
 
-        # Compute reward
         reward = 0.0
         outcome = "ongoing"
         if opp_out and not ego_out:
@@ -380,7 +694,6 @@ class JetBotSumoEnv(gym.Env):
         elif ego_out and opp_out:
             outcome = "draw"
         elif truncated:
-            # Penalize passive timeouts while keeping a small ring-dominance tie-breaker
             ego_r_end = float(np.linalg.norm(state_a.pos[:2]))
             opp_r_end = float(np.linalg.norm(state_b.pos[:2]))
             reward += -2.0 + float(np.clip((opp_r_end - ego_r_end) * 1.5, -0.5, 0.5))
@@ -389,52 +702,47 @@ class JetBotSumoEnv(gym.Env):
         curr_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
         curr_ego_r = float(np.linalg.norm(state_a.pos[:2]))
         curr_opp_r = float(np.linalg.norm(state_b.pos[:2]))
+        ego_edge = self.out_radius("bot_a")
 
         if self.dense_reward:
-            # 1. Facing alignment (strictly smaller than step penalty so staring passively is net-negative)
             to_opp = state_b.pos[:2] - state_a.pos[:2]
             dist_safe = max(curr_dist, 1e-6)
             heading_vec = np.array([np.cos(state_a.yaw), np.sin(state_a.yaw)])
             cos_align = float(np.dot(heading_vec, to_opp / dist_safe))
             forward_cmd = 0.5 * float(act_a[0] + act_a[1])
 
+            # 1. facing the opponent (smaller than the time penalty, so staring is net-negative)
             reward += 0.008 * max(0.0, cos_align)
-
-            # 2. Forward charge incentive when opponent is in front
+            # 2. driving forward while the opponent is ahead
             if cos_align > 0.25 and forward_cmd > 0.0:
                 reward += 0.014 * cos_align * forward_cmd
-
-            # 3. Potential-based approach shaping
+            # 3. approach (potential-based)
             reward += float(np.clip(1.2 * (self._prev_dist - curr_dist), -0.08, 0.10))
-
-            # 4. Potential-based push-out shaping (opponent pushed closer to ring edge)
-            opp_r_delta = curr_opp_r - self._prev_opp_r
-            reward += float(np.clip(4.0 * opp_r_delta, -0.20, 0.40))
-
-            # 5. Active forward ramming contact bonus
+            # 4. opponent pushed towards the line (potential-based)
+            reward += float(np.clip(4.0 * (curr_opp_r - self._prev_opp_r), -0.20, 0.40))
+            # 5. ramming contact
             if in_contact and cos_align > 0.3 and forward_cmd > 0.25:
                 reward += 0.06
-
-            # 6. Edge danger penalty (teaches staying inside the white tawara border)
-            if curr_ego_r > (self.ring_radius - 0.10):
-                edge_excess = (curr_ego_r - (self.ring_radius - 0.10)) / 0.10
-                reward -= 0.04 * min(edge_excess, 1.5)
-
-            # 7. Time penalty exceeding passive facing reward to discourage stalling
+            # 6. own wheels close to the line
+            margin = self.ring_radius - 0.12
+            if ego_edge > margin:
+                reward -= 0.05 * min((ego_edge - margin) / 0.12, 1.5)
+            # 7. time
             reward -= 0.015
 
         self._prev_dist = curr_dist
         self._prev_opp_r = curr_opp_r
 
-        obs_a = self._render_camera("bot_a_cam")
+        obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
-        self._last_obs_b = self._render_camera("bot_b_cam") if self._opponent.uses_camera else None
+        self._last_obs_b = self._observe("bot_b") if self._opponent.uses_camera else None
 
         info = {
             "ego_pos": state_a.pos.copy(),
             "opp_pos": state_b.pos.copy(),
             "ego_r": curr_ego_r,
             "opp_r": curr_opp_r,
+            "ego_edge_r": ego_edge,
             "distance": curr_dist,
             "in_contact": in_contact,
             "outcome": outcome,
@@ -442,6 +750,7 @@ class JetBotSumoEnv(gym.Env):
             "is_loss": outcome == "loss",
             "action_a": act_a,
             "action_b": act_b,
+            "opponent_type": self.episode_params.get("opponent_type"),
         }
 
         if self.render_mode == "human":
@@ -460,12 +769,9 @@ class JetBotSumoEnv(gym.Env):
 
         if self.render_mode == "rgb_array":
             if self._rgb_renderer is None:
-                self._rgb_renderer = mujoco.Renderer(
-                    self.model, height=self.render_height, width=self.render_width
-                )
+                self._rgb_renderer = mujoco.Renderer(self.model, height=self.render_height, width=self.render_width)
             self._rgb_renderer.update_scene(self.data, camera="broadcast")
             frame = self._rgb_renderer.render().copy()
-
             if self.show_camera_insets:
                 frame = self._compose_camera_insets(frame)
             return frame
@@ -473,46 +779,33 @@ class JetBotSumoEnv(gym.Env):
         return None
 
     def _compose_camera_insets(self, frame: np.ndarray) -> np.ndarray:
-        """Overlay Bot A (red) and Bot B (blue) on-board camera feeds onto broadcast view."""
-        cam_a = self._last_obs_a if self._last_obs_a is not None else self._render_camera("bot_a_cam")
-        cam_b = self._last_obs_b if self._last_obs_b is not None else self._render_camera("bot_b_cam")
+        """Overlay the bot camera images (what the policies see) onto the broadcast view."""
+        cam_a = self._last_obs_a if self._last_obs_a is not None else self._observe("bot_a")
+        cam_b = self._last_obs_b if self._last_obs_b is not None else self._observe("bot_b")
 
-        inset_size = min(self.render_height // 3, 144)
-        margin = 12
-        border = 3
-
+        inset_w = min(self.render_width // 3, 192)
+        inset_h = inset_w * 3 // 4
+        margin, border = 12, 3
         canvas = Image.fromarray(frame)
         draw = ImageDraw.Draw(canvas)
+        im_a = Image.fromarray(cam_a).resize((inset_w, inset_h), Image.Resampling.BILINEAR)
+        im_b = Image.fromarray(cam_b).resize((inset_w, inset_h), Image.Resampling.BILINEAR)
 
-        im_a = Image.fromarray(cam_a).resize((inset_size, inset_size), Image.Resampling.NEAREST)
-        im_b = Image.fromarray(cam_b).resize((inset_size, inset_size), Image.Resampling.NEAREST)
-
-        # Bottom-left: Bot A (Ego / Red)
-        ax0 = margin
-        ay0 = self.render_height - inset_size - margin
-        draw.rectangle(
-            [ax0 - border, ay0 - border - 18, ax0 + inset_size + border, ay0 + inset_size + border],
-            fill=(200, 35, 35),
-        )
-        draw.text((ax0 + 4, ay0 - 16), "Bot A Cam (PPO)", fill=(255, 255, 255))
+        ax0, ay0 = margin, self.render_height - inset_h - margin
+        draw.rectangle([ax0 - border, ay0 - border - 18, ax0 + inset_w + border, ay0 + inset_h + border], fill=(40, 140, 40))
+        draw.text((ax0 + 4, ay0 - 16), "our bot (policy)", fill=(255, 255, 255))
         canvas.paste(im_a, (ax0, ay0))
 
-        # Bottom-right: Bot B (Opponent / Blue)
-        bx0 = self.render_width - inset_size - margin
-        by0 = self.render_height - inset_size - margin
-        draw.rectangle(
-            [bx0 - border, by0 - border - 18, bx0 + inset_size + border, by0 + inset_size + border],
-            fill=(35, 110, 225),
-        )
-        draw.text((bx0 + 4, by0 - 16), "Bot B Cam (Opp)", fill=(255, 255, 255))
+        bx0, by0 = self.render_width - inset_w - margin, self.render_height - inset_h - margin
+        draw.rectangle([bx0 - border, by0 - border - 18, bx0 + inset_w + border, by0 + inset_h + border], fill=(35, 35, 40))
+        draw.text((bx0 + 4, by0 - 16), f"opponent ({self.episode_params.get('opponent_type', '?')})", fill=(255, 255, 255))
         canvas.paste(im_b, (bx0, by0))
-
         return np.asarray(canvas, dtype=np.uint8)
 
     def close(self) -> None:
-        if self._obs_renderer is not None:
-            self._obs_renderer.close()
-            self._obs_renderer = None
+        if getattr(self, "_cam_renderer", None) is not None:
+            self._cam_renderer.close()
+            self._cam_renderer = None
         if self._rgb_renderer is not None:
             self._rgb_renderer.close()
             self._rgb_renderer = None

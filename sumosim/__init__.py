@@ -11,6 +11,7 @@ import gymnasium as gym
 from sumosim.env import JetBotSumoEnv
 from sumosim.opponents import (
     BotState,
+    MixedOpponent,
     PolicyOpponent,
     RandomOpponent,
     ScriptedSumoOpponent,
@@ -26,6 +27,7 @@ gym.register(
 __all__ = [
     "JetBotSumoEnv",
     "BotState",
+    "MixedOpponent",
     "StationaryOpponent",
     "RandomOpponent",
     "ScriptedSumoOpponent",
