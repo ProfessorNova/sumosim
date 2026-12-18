@@ -195,6 +195,30 @@ def test_realism_nominal_is_deterministic() -> None:
     assert a["opponent_type"] == "jetbot_ram"
 
 
+def test_realism_heavy_tail_and_linear_schedule() -> None:
+    from sumosim.train import linear_schedule
+
+    r = Realism()
+    rng = np.random.default_rng(0)
+    samples = [r.sample(rng, randomize=True) for _ in range(1000)]
+    masses = [s["mass_b"] for s in samples]
+    frics = [s["wheel_friction_b"] for s in samples]
+    damps = [s["damping_b"] for s in samples]
+    heavy_share = sum(m > r.opp_mass_normal_max for m in masses) / len(masses)
+    assert 0.14 < heavy_share < 0.26, heavy_share
+    assert min(masses) >= r.opp_mass[0] and max(masses) > 2.0 and max(masses) <= r.opp_mass[1]
+    assert max(frics) > 1.6 and max(damps) > 0.04
+    # narrow custom range below normal_max still samples inside bounds
+    narrow = Realism(opp_mass=(0.5, 0.9), heavy_opponent_prob=0.5)
+    nm = [narrow.sample(rng, randomize=True)["mass_b"] for _ in range(50)]
+    assert all(0.5 <= m <= 0.9 for m in nm)
+
+    sched = linear_schedule(1.5e-4, 2e-5)
+    assert sched(1.0) == pytest.approx(1.5e-4)
+    assert sched(0.5) == pytest.approx(0.85e-4)
+    assert sched(0.0) == pytest.approx(2e-5)
+
+
 def test_fisheye_model_and_pipeline() -> None:
     # r = f * (theta + k1 theta^3) inverts correctly
     th = theta_from_radius(np.array([0.0, 100.0, 300.0]), 300.0, -0.03)

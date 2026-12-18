@@ -38,6 +38,15 @@ from sumosim.env import JetBotSumoEnv
 from sumosim.scene import DEFAULT_RAMP_STL_PATH, DEFAULT_STL_PATH
 
 
+def linear_schedule(initial_value: float, final_value: float) -> Callable[[float], float]:
+    """Linearly anneal a scalar from ``initial_value`` (progress=1) to ``final_value`` (progress=0)."""
+
+    def _schedule(progress_remaining: float) -> float:
+        return final_value + progress_remaining * (initial_value - final_value)
+
+    return _schedule
+
+
 def make_sumo_env(
     rank: int,
     seed: int,
@@ -177,8 +186,8 @@ class SelfPlayCallback(BaseCallback):
 
     In ``curriculum`` mode, uses **win-rate-gated progression** (``stage_thresholds``):
       Stage 0 -> stationary opponent
-      Stage 1 -> mixed scripted opponents, strength 0.5
-      Stage 2 -> mixed scripted opponents, strength 0.9
+      Stage 1 -> mixed scripted opponents, strength 0.45 (+stationary replay)
+      Stage 2 -> mixed scripted opponents, strength 0.85 (+stationary replay)
       Stage 3 -> vision self-play pool + mixed scripted    (snapshot every ``swap_freq``)
     A stage is left when the win rate over the last ``curriculum_window`` bouts reaches its
     threshold, or after ``stage_max_steps`` timesteps in it (so a run cannot get stuck in one stage).
@@ -188,9 +197,9 @@ class SelfPlayCallback(BaseCallback):
     opponents instead of relying on how its own copies react.
     """
 
-    # A privileged scripted bot (knows both positions) wins only ~55 % against the randomised
-    # standing opponent: heavy, high-friction opponents can stall a push for the whole bout.
-    STAGE_THRESHOLDS: tuple[float, float, float] = (0.50, 0.50, 0.45)
+    # A privileged straight-line charger wins ~53% clean (~45% with 0.4 action noise) vs the
+    # heavy-tail randomised standing opponent, ~40% vs mixed 0.45, and ~35% vs mixed 0.85.
+    STAGE_THRESHOLDS: tuple[float, float, float] = (0.45, 0.40, 0.38)
 
     def __init__(
         self,
@@ -234,14 +243,19 @@ class SelfPlayCallback(BaseCallback):
         self._stage_start = self.num_timesteps
         self._stage_outcomes.clear()
         if stage == 0:
+            self.training_env.env_method("set_stationary_prob", 0.0)
             self.training_env.env_method("set_opponent_mode", "stationary")
             label = "stationary opponent"
         elif stage == 1:
-            self.training_env.env_method("set_opponent_mode", "mixed", 0.5)
-            label = "mixed scripted opponents (strength 0.5)"
+            stat_p = max(0.25, self.stationary_prob)
+            self.training_env.env_method("set_stationary_prob", stat_p)
+            self.training_env.env_method("set_opponent_mode", "mixed", 0.45)
+            label = f"mixed scripted opponents (strength 0.45, +{stat_p:.0%} stationary)"
         elif stage == 2:
-            self.training_env.env_method("set_opponent_mode", "mixed", 0.9)
-            label = "mixed scripted opponents (strength 0.9)"
+            stat_p = max(0.15, self.stationary_prob)
+            self.training_env.env_method("set_stationary_prob", stat_p)
+            self.training_env.env_method("set_opponent_mode", "mixed", 0.85)
+            label = f"mixed scripted opponents (strength 0.85, +{stat_p:.0%} stationary)"
         else:
             self._last_swap_step = self.num_timesteps
             self.training_env.env_method("set_stationary_prob", self.stationary_prob)
@@ -326,6 +340,9 @@ class SelfPlayCallback(BaseCallback):
     def _on_rollout_end(self) -> None:
         if self.mode == "curriculum":
             self.logger.record("sumo/curriculum_stage", self._curriculum_stage)
+            if self._stage_outcomes:
+                wr = sum(1 for o in self._stage_outcomes if o == "win") / len(self._stage_outcomes)
+                self.logger.record("sumo/stage_win_rate", wr)
 
 
 class VideoCallback(BaseCallback):
@@ -439,22 +456,26 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--opponent-strength", type=float, default=0.85, help="Scripted opponent speed scale")
     parser.add_argument("--swap-freq", type=int, default=50_000, help="Self-play snapshot interval (timesteps)")
-    parser.add_argument("--stage-thresholds", type=str, default="0.50,0.50,0.45",
+    parser.add_argument("--stage-thresholds", type=str, default="0.45,0.40,0.38",
                         help="Curriculum: win rates to leave stages 0, 1 and 2")
-    parser.add_argument("--stage-max-steps", type=int, default=500_000,
+    parser.add_argument("--stage-max-steps", type=int, default=800_000,
                         help="Curriculum: leave a stage after this many timesteps even below its threshold (0 = never)")
-    parser.add_argument("--stationary-prob", type=float, default=0.10,
+    parser.add_argument("--stationary-prob", type=float, default=0.15,
                         help="Self-play: share of bouts against a standing opponent")
     parser.add_argument("--max-yaw-jitter", type=float, default=40.0, help="Initial yaw randomization (+/- deg)")
     parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel",
                         help="When a bot is out: a drive wheel beyond the line (default), its centre, or all contacts")
     parser.add_argument("--no-randomize", action="store_true", help="Disable domain randomisation (nominal robot and scene)")
     parser.add_argument("--sparse-reward", action="store_true", help="Disable dense shaping rewards")
-    parser.add_argument("--n-steps", type=int, default=256, help="Rollout steps per env")
-    parser.add_argument("--batch-size", type=int, default=256, help="Minibatch size")
+    parser.add_argument("--n-steps", type=int, default=128, help="Rollout steps per env")
+    parser.add_argument("--batch-size", type=int, default=512, help="Minibatch size")
     parser.add_argument("--n-epochs", type=int, default=4, help="Optimization epochs per update")
-    parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate")
-    parser.add_argument("--ent-coef", type=float, default=0.005, help="Entropy bonus coefficient")
+    parser.add_argument("--lr", type=float, default=1.5e-4, help="Initial learning rate")
+    parser.add_argument("--lr-end", type=float, default=2e-5,
+                        help="Final learning rate for linear decay (equal to --lr for constant)")
+    parser.add_argument("--target-kl", type=float, default=0.03,
+                        help="Early-stop PPO epoch when approx_kl exceeds 1.5x this value (0 = off)")
+    parser.add_argument("--ent-coef", type=float, default=0.01, help="Entropy bonus coefficient")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", type=str, default="auto", help="PyTorch device ('auto', 'cpu', 'cuda')")
     parser.add_argument("--save-dir", type=str, default="runs/sumo_lstm", help="Output directory for checkpoints & logs")
@@ -523,10 +544,15 @@ def main() -> None:
         print(f"Resuming {algo_cls.__name__} model from: {args.resume}")
         model = algo_cls.load(args.resume, env=vec_env, device=args.device, tensorboard_log=str(tb_dir))
     else:
+        lr_end = min(args.lr, args.lr_end) if args.lr_end >= 0 else args.lr
+        learning_rate: float | Callable[[float], float] = (
+            args.lr if lr_end == args.lr else linear_schedule(args.lr, lr_end)
+        )
+        target_kl = args.target_kl if args.target_kl > 0 else None
         model = algo_cls(
             policy=policy,
             env=vec_env,
-            learning_rate=args.lr,
+            learning_rate=learning_rate,
             n_steps=args.n_steps,
             batch_size=args.batch_size,
             n_epochs=args.n_epochs,
@@ -536,6 +562,7 @@ def main() -> None:
             ent_coef=args.ent_coef,
             vf_coef=0.5,
             max_grad_norm=0.5,
+            target_kl=target_kl,
             policy_kwargs=policy_kwargs,
             tensorboard_log=str(tb_dir),
             seed=args.seed,

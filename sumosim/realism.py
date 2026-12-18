@@ -114,19 +114,25 @@ class Realism:
     motor_damping: tuple[float, float] = (0.010, 0.026)   # N m s / rad at the wheel: sets torque and response time
     motor_damping_nominal: float = 0.016
     # higher upper bounds for the opponent so the policy also learns to handle very heavy, grippy
-    # or hard-to-push robots (e.g. rubber treads, strong gearing, extra ballast)
+    # or hard-to-push robots (e.g. rubber treads, strong gearing, extra ballast). Sampled with a
+    # right-skewed heavy tail so most bouts stay against realistic peer-sized bots while
+    # ``heavy_opponent_prob`` of bouts draw from the upper tail.
+    heavy_opponent_prob: float = 0.20
     opp_motor_damping: tuple[float, float] = (0.010, 0.045)
+    opp_motor_damping_normal_max: float = 0.026
 
     # masses
     our_mass: tuple[float, float] = (0.65, 1.10)          # incl. the 150 g ram
     com_jitter: float = 0.012                             # m, centre of mass +- in x and y
     our_mass_nominal: float = BOT_MASS_NO_RAM + RAM_MASS
     opp_mass: tuple[float, float] = (0.45, 2.20)
+    opp_mass_normal_max: float = 1.35
 
     # friction of the wheels on the glossy floor, and between the bots
     wheel_friction: tuple[float, float] = (0.45, 1.10)
     wheel_friction_nominal: float = 0.80
     opp_wheel_friction: tuple[float, float] = (0.45, 1.80)
+    opp_wheel_friction_normal_max: float = 1.10
     body_friction: tuple[float, float] = (0.25, 0.60)
 
     # camera
@@ -233,6 +239,17 @@ class Realism:
                 return float(nominal if nominal is not None else 0.5 * (rng_range[0] + rng_range[1]))
             return float(rng.uniform(*rng_range))
 
+        heavy_opp = randomize and rng.random() < self.heavy_opponent_prob
+
+        def u_opp(rng_range, normal_max, nominal):
+            if not randomize:
+                return float(nominal)
+            lo, hi = rng_range
+            split = float(np.clip(normal_max, lo, hi))
+            if heavy_opp and hi > split:
+                return float(rng.uniform(split, hi))
+            return float(rng.uniform(lo, split))
+
         def pm(width):
             return float(rng.uniform(-width, width)) if randomize else 0.0
 
@@ -246,13 +263,13 @@ class Realism:
             "mismatch_a": pm(self.motor_mismatch),
             "mismatch_b": pm(self.motor_mismatch),
             "damping_a": u(self.motor_damping, self.motor_damping_nominal),
-            "damping_b": u(self.opp_motor_damping, self.motor_damping_nominal),
+            "damping_b": u_opp(self.opp_motor_damping, self.opp_motor_damping_normal_max, self.motor_damping_nominal),
             "mass_a": u(self.our_mass, self.our_mass_nominal),
-            "mass_b": u(self.opp_mass, 0.85),
+            "mass_b": u_opp(self.opp_mass, self.opp_mass_normal_max, 0.85),
             "com_a": (pm(self.com_jitter), pm(self.com_jitter)),
             "com_b": (pm(self.com_jitter), pm(self.com_jitter)),
             "wheel_friction_a": u(self.wheel_friction, self.wheel_friction_nominal),
-            "wheel_friction_b": u(self.opp_wheel_friction, self.wheel_friction_nominal),
+            "wheel_friction_b": u_opp(self.opp_wheel_friction, self.opp_wheel_friction_normal_max, self.wheel_friction_nominal),
             "body_friction": u(self.body_friction, 0.4),
             "focal_640": u(self.focal_640, self.focal_640_nominal),
             "k1": u(self.k1, self.k1_nominal),

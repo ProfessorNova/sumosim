@@ -950,8 +950,8 @@ class JetBotSumoEnv(gym.Env):
         reward = 0.0
         outcome = "ongoing"
         if opp_out and not ego_out:
-            speed_bonus = 2.0 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
-            reward += 10.0 + speed_bonus
+            speed_bonus = 3.0 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
+            reward += 15.0 + speed_bonus
             outcome = "win"
         elif ego_out and not opp_out:
             reward -= 10.0
@@ -961,7 +961,7 @@ class JetBotSumoEnv(gym.Env):
         elif truncated:
             ego_r_end = float(np.linalg.norm(state_a.pos[:2]))
             opp_r_end = float(np.linalg.norm(state_b.pos[:2]))
-            reward += -2.0 + float(np.clip((opp_r_end - ego_r_end) * 1.5, -0.5, 0.5))
+            reward += -5.0 + float(np.clip((opp_r_end - ego_r_end) * 2.5, -1.0, 1.0))
             outcome = "timeout"
 
         curr_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
@@ -975,22 +975,28 @@ class JetBotSumoEnv(gym.Env):
             heading_vec = np.array([np.cos(state_a.yaw), np.sin(state_a.yaw)])
             cos_align = float(np.dot(heading_vec, to_opp / dist_safe))
             forward_cmd = 0.5 * float(act_a[0] + act_a[1])
+            d_dist = self._prev_dist - curr_dist
+            d_opp_r = curr_opp_r - self._prev_opp_r
+            moving_opp_out = d_opp_r > 5e-4  # > 1 cm/s outward
+            ramming = in_contact and cos_align > 0.30 and forward_cmd > 0.25
 
             # 1. facing the opponent (smaller than the time penalty, so staring is net-negative)
             reward += 0.008 * max(0.0, cos_align)
-            # 2. driving forward while the opponent is ahead
-            if cos_align > 0.25 and forward_cmd > 0.0:
-                reward += 0.014 * cos_align * forward_cmd
-            # 3. approach (potential-based)
-            reward += float(np.clip(1.2 * (self._prev_dist - curr_dist), -0.08, 0.10))
-            # 4. opponent pushed towards the line (potential-based)
-            reward += float(np.clip(4.0 * (curr_opp_r - self._prev_opp_r), -0.20, 0.40))
-            # 5. ramming contact
-            if in_contact and cos_align > 0.3 and forward_cmd > 0.25:
-                reward += 0.06
-            # 6. own wheels close to the line
+            # 2. driving forward while aligned (only while approaching or pushing outward,
+            #    so stalling nose-to-nose against an opponent cannot be farmed)
+            if cos_align > 0.35 and forward_cmd > 0.10 and (not in_contact or moving_opp_out):
+                reward += 0.012 * cos_align * forward_cmd
+            # 3. approach (potential-based, symmetric clip prevents oscillation farming)
+            reward += float(np.clip(2.5 * d_dist, -0.20, 0.20))
+            # 4. opponent pushed towards the line (potential-based, symmetric clip)
+            reward += float(np.clip(8.0 * d_opp_r, -0.60, 0.60))
+            # 5. ramming contact: real bonus only when pushing the opponent outward; tiny signal
+            #    during deadlocked contact so stalemate stays strictly net-negative per step
+            if ramming:
+                reward += 0.02 if moving_opp_out else 0.004
+            # 6. own wheels close to the line (suppressed while finishing an outward push)
             margin = self.ring_radius - 0.12
-            if ego_edge > margin:
+            if ego_edge > margin and not (ramming and moving_opp_out and curr_opp_r > curr_ego_r):
                 reward -= 0.05 * min((ego_edge - margin) / 0.12, 1.5)
             # 7. time
             reward -= 0.015
