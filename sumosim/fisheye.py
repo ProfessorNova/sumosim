@@ -15,11 +15,13 @@ import math
 
 import numpy as np
 
-from sumosim.realism import CAMERA_SIZE, SHADING_BG, SHADING_RADIUS, SHADING_RG
+from sumosim.realism import (BLACK_OFFSET_RGB, CAMERA_SIZE, FLARE_RADIUS, FLARE_RGB, SHADING_BG, SHADING_RADIUS,
+                              SHADING_RG)
 
 THETA_LIMIT = math.radians(70.0)   # beyond this the pinhole render is not sampled (image corners)
 AE_STRENGTH = 0.7         # 1 = full auto exposure, 0 = fixed gain
-AE_TARGET = 120.0         # calibrated so the median sim frame is as bright as the real ones (102)
+AE_TARGET = 116.0         # calibrated with sumosim.domain_gap (2026-12-17): floor colour and the brightness
+                          # per image row match the real frames (median frame mean: real 97)
 
 
 def theta_from_radius(r_px: np.ndarray, focal: float, k1: float) -> np.ndarray:
@@ -101,6 +103,8 @@ class FisheyeCamera:
     def set_look(self, p: dict) -> None:
         """Per-episode camera look (keys as produced by ``Realism.sample``)."""
         self.shading_strength = float(p.get("shading_strength", 1.0))
+        self.flare_strength = float(p.get("flare_strength", 1.0))
+        self.black_level_strength = float(p.get("black_level_strength", 1.0))
         self.white_balance = np.asarray(p.get("white_balance", (1.0, 1.0, 1.0)), np.float32)
         self.exposure = float(p.get("exposure", 1.0))
         self.noise_std = float(p.get("noise_std", 0.0))
@@ -117,6 +121,10 @@ class FisheyeCamera:
         gain = np.stack([1.0 + s * (rg - 1.0), np.ones_like(rg), 1.0 + s * (bg - 1.0)], -1)
         wb = getattr(self, "white_balance", np.ones(3, np.float32))
         self._gain = (gain * wb).astype(np.float32)
+        a, b = FLARE_RADIUS
+        ramp = np.clip((self._radius - a) / (b - a), 0.0, 1.0) ** 1.5
+        self._flare = (getattr(self, "flare_strength", 1.0) * ramp[..., None]
+                       * np.asarray(FLARE_RGB, np.float32)).astype(np.float32)
 
     def reset(self) -> None:
         self._ae_gain = None
@@ -156,9 +164,25 @@ class FisheyeCamera:
             self._ae_gain *= (want / self._ae_gain) ** 0.5
         self._ae_gain = float(np.clip(self._ae_gain, 0.35, 3.5))
         img = img * self._ae_gain
+        img = img + self._flare
+        img = self._black_level(img)
         if self.noise_std > 0 and rng is not None:
             img = img + rng.normal(0.0, self.noise_std * math.sqrt(max(self._ae_gain, 0.5)), img.shape).astype(np.float32)
         return np.clip(img + 0.5, 0, 255).astype(np.uint8)
+
+
+    def _black_level(self, img: np.ndarray) -> np.ndarray:
+        """The real sensor's black is navy blue: red drops and blue rises in the darkest pixels."""
+        s = getattr(self, "black_level_strength", 1.0)
+        if s <= 0:
+            return img
+        lum = img @ np.array([0.299, 0.587, 0.114], np.float32)
+        r, g, b = (s * v for v in BLACK_OFFSET_RGB)
+        img = img.copy()
+        img[..., 0] += r * np.clip(1.0 - lum / 55.0, 0.0, 1.0)
+        img[..., 1] += g * np.clip(1.0 - lum / 40.0, 0.0, 1.0)
+        img[..., 2] += b * np.clip(1.0 - lum / 30.0, 0.0, 1.0)
+        return img
 
 
 def _box_blur_x(img: np.ndarray, length: float) -> np.ndarray:

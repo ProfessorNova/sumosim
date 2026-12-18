@@ -19,3 +19,7 @@ runs/
 .DS_Store
 .vscode/
 .idea/
+
+# MuJoCo writes harmless EGL warnings here
+MUJOCO_LOG.TXT
+*.blend1

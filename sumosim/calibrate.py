@@ -4,6 +4,10 @@ Recordings come from ~/workspace/jetbot (jetbot.py, button A): video.mkv (MJPEG 
 frames.csv (capture time per frame, bot clock) and actions.csv (motor commands as they reached
 the driver, bot clock). Needs ffmpeg.
 
+REC is a recording folder, or its name inside $SUMOSIM_RECORDINGS (default
+~/workspace/jetbot/recordings), or ``arena`` for the three arena runs of 2026-12-16 that the
+values in sumosim.realism come from.
+
     python -m sumosim.calibrate turn   REC [REC ...]   # dead time, lag and turn gain of the drive
     python -m sumosim.calibrate spins  REC [REC ...]   # find full turns -> image pixels per 360 deg
     python -m sumosim.calibrate lens   REC [REC ...]   # fisheye focal length, distortion, pitch
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import subprocess
 from pathlib import Path
 
@@ -27,6 +32,30 @@ import numpy as np
 
 W, H = 320, 240          # analysis resolution (half of the camera's 640x480)
 BAND = (20, 140)         # rows used for the global rotation estimate (room above the floor)
+
+DEFAULT_RECORDINGS = "~/workspace/jetbot/recordings"
+# The arena runs of 2026-12-16 behind the values in sumosim.realism (16-49-29 is carpet, elsewhere)
+ARENA_RUNS = ("2026-12-16_16-50-35", "2026-12-16_16-51-35", "2026-12-16_16-53-04")
+
+
+def recordings_dir() -> Path:
+    """Folder that holds the recordings: $SUMOSIM_RECORDINGS, else the jetbot repo's recordings."""
+    return Path(os.environ.get("SUMOSIM_RECORDINGS", DEFAULT_RECORDINGS)).expanduser()
+
+
+def resolve_recordings(args: list[str]) -> list[Path]:
+    """Recording folders from paths, names inside ``recordings_dir()``, or ``arena`` (ARENA_RUNS)."""
+    out = []
+    for arg in args:
+        for name in ARENA_RUNS if arg == "arena" else (arg,):
+            path = Path(name).expanduser()
+            if not (path / "frames.csv").exists():
+                path = recordings_dir() / name
+            if not (path / "frames.csv").exists():
+                raise FileNotFoundError(f"recording {name!r} not found, neither as a path nor in {recordings_dir()} "
+                                        f"(set SUMOSIM_RECORDINGS to the folder with the recordings)")
+            out.append(path)
+    return out
 
 
 # ----------------------------------------------------------------------------- loading
@@ -391,7 +420,7 @@ def main() -> None:
                     help="image shift (px at 320 wide) of one full turn, from 'spins' (default: 2026-12-16 value)")
     ap.add_argument("--ymax", type=float, default=120, help="lens: only tiles above this row (far scene)")
     args = ap.parse_args()
-    recs = [Recording(p) for p in args.recordings]
+    recs = [Recording(p) for p in resolve_recordings(args.recordings)]
 
     if args.what == "turn":
         res = fit_turn(recs)

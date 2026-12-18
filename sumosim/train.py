@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
+import sys
 from collections import deque
 from pathlib import Path
 from typing import Callable
@@ -53,6 +55,9 @@ def make_sumo_env(
     """Factory function for vectorized JetBotSumoEnv instances."""
 
     def _init() -> gym.Env:
+        # one torch thread per worker: in self-play every worker runs the opponent policy on the
+        # CPU, and 16 workers with a thread per core each would fight over the cores
+        torch.set_num_threads(1)
         env = JetBotSumoEnv(
             stl_path=stl_path,
             ramp_stl_path=ramp_stl_path,
@@ -127,6 +132,7 @@ class SumoMetricsCallback(BaseCallback):
         super().__init__(verbose)
         self.outcomes: deque[str] = deque(maxlen=window_size)
         self.had_contact: deque[float] = deque(maxlen=window_size)
+        self.stationary_outcomes: deque[str] = deque(maxlen=window_size)
         self._env_contact: np.ndarray | None = None
 
     def _on_training_start(self) -> None:
@@ -144,6 +150,8 @@ class SumoMetricsCallback(BaseCallback):
                 self.outcomes.append(str(info.get("outcome", "unknown")))
                 self.had_contact.append(1.0 if self._env_contact[idx] else 0.0)
                 self._env_contact[idx] = False
+                if info.get("opponent_stationary", False):
+                    self.stationary_outcomes.append(str(info.get("outcome", "unknown")))
 
         return True
 
@@ -155,6 +163,9 @@ class SumoMetricsCallback(BaseCallback):
         self.logger.record("sumo/loss_rate", sum(1 for o in self.outcomes if o == "loss") / n)
         self.logger.record("sumo/timeout_rate", sum(1 for o in self.outcomes if o == "timeout") / n)
         self.logger.record("sumo/contact_rate", float(np.mean(self.had_contact)))
+        if len(self.stationary_outcomes) >= 10:
+            self.logger.record("sumo/win_rate_vs_stationary",
+                               sum(1 for o in self.stationary_outcomes if o == "win") / len(self.stationary_outcomes))
 
 
 class SelfPlayCallback(BaseCallback):
@@ -164,14 +175,22 @@ class SelfPlayCallback(BaseCallback):
     assigns each worker env either a sampled historical snapshot or (with probability
     ``scripted_prob``) the mixed scripted opponent to prevent forgetting / strategic cycling.
 
-    In ``curriculum`` mode, uses **win-rate-gated progression**:
-      Stage 0 -> stationary opponent                       (advance when win_rate >= 0.65)
-      Stage 1 -> mixed scripted opponents, strength 0.5    (advance when win_rate >= 0.60)
-      Stage 2 -> mixed scripted opponents, strength 0.9    (advance when win_rate >= 0.55)
+    In ``curriculum`` mode, uses **win-rate-gated progression** (``stage_thresholds``):
+      Stage 0 -> stationary opponent
+      Stage 1 -> mixed scripted opponents, strength 0.5
+      Stage 2 -> mixed scripted opponents, strength 0.9
       Stage 3 -> vision self-play pool + mixed scripted    (snapshot every ``swap_freq``)
+    A stage is left when the win rate over the last ``curriculum_window`` bouts reaches its
+    threshold, or after ``stage_max_steps`` timesteps in it (so a run cannot get stuck in one stage).
+
+    In self-play (stage 3 and ``self_play`` mode) ``stationary_prob`` of all bouts are against a
+    standing opponent, whatever the env's opponent is, so the policy keeps beating passive
+    opponents instead of relying on how its own copies react.
     """
 
-    STAGE_THRESHOLDS: tuple[float, float, float] = (0.65, 0.60, 0.55)
+    # A privileged scripted bot (knows both positions) wins only ~55 % against the randomised
+    # standing opponent: heavy, high-friction opponents can stall a push for the whole bout.
+    STAGE_THRESHOLDS: tuple[float, float, float] = (0.50, 0.50, 0.45)
 
     def __init__(
         self,
@@ -184,6 +203,9 @@ class SelfPlayCallback(BaseCallback):
         scripted_prob: float = 0.3,
         curriculum_window: int = 40,
         min_stage_episodes: int = 20,
+        stage_thresholds: tuple[float, float, float] | None = None,
+        stage_max_steps: int = 0,
+        stationary_prob: float = 0.10,
         verbose: int = 1,
     ) -> None:
         super().__init__(verbose)
@@ -196,6 +218,10 @@ class SelfPlayCallback(BaseCallback):
         self.max_pool_size = max_pool_size
         self.scripted_prob = scripted_prob
         self.min_stage_episodes = min_stage_episodes
+        self.stage_thresholds = tuple(stage_thresholds) if stage_thresholds is not None else self.STAGE_THRESHOLDS
+        self.stage_max_steps = stage_max_steps
+        self.stationary_prob = stationary_prob
+        self._stage_start = 0
 
         self._pool: list[Path] = []
         self._last_swap_step = 0
@@ -205,6 +231,7 @@ class SelfPlayCallback(BaseCallback):
 
     def _set_stage(self, stage: int) -> None:
         self._curriculum_stage = stage
+        self._stage_start = self.num_timesteps
         self._stage_outcomes.clear()
         if stage == 0:
             self.training_env.env_method("set_opponent_mode", "stationary")
@@ -217,7 +244,8 @@ class SelfPlayCallback(BaseCallback):
             label = "mixed scripted opponents (strength 0.9)"
         else:
             self._last_swap_step = self.num_timesteps
-            label = "vision self-play pool"
+            self.training_env.env_method("set_stationary_prob", self.stationary_prob)
+            label = f"vision self-play pool ({self.stationary_prob:.0%} of bouts against a standing opponent)"
         if self.verbose:
             print(f"[Curriculum] Step {self.num_timesteps:,} -> Stage {stage}: {label}")
         if stage == 3:
@@ -255,6 +283,8 @@ class SelfPlayCallback(BaseCallback):
     def _on_training_start(self) -> None:
         if self.mode == "curriculum":
             self._set_stage(0)
+        elif self.mode == "self_play":
+            self.training_env.env_method("set_stationary_prob", self.stationary_prob)
 
     def _on_step(self) -> bool:
         if self.mode == "curriculum":
@@ -267,11 +297,19 @@ class SelfPlayCallback(BaseCallback):
             if self._curriculum_stage < 3:
                 if len(self._stage_outcomes) >= self.min_stage_episodes:
                     stage_wr = sum(1 for o in self._stage_outcomes if o == "win") / len(self._stage_outcomes)
-                    if stage_wr >= self.STAGE_THRESHOLDS[self._curriculum_stage]:
+                    if stage_wr >= self.stage_thresholds[self._curriculum_stage]:
                         if self.verbose:
                             print(
                                 f"[Curriculum] Stage {self._curriculum_stage} mastered! "
                                 f"(win_rate={stage_wr:.1%} over {len(self._stage_outcomes)} eps)"
+                            )
+                        self._set_stage(self._curriculum_stage + 1)
+                    elif self.stage_max_steps and self.num_timesteps - self._stage_start >= self.stage_max_steps:
+                        if self.verbose:
+                            print(
+                                f"[Curriculum] Stage {self._curriculum_stage}: {self.stage_max_steps:,} steps without "
+                                f"reaching {self.stage_thresholds[self._curriculum_stage]:.0%} "
+                                f"(win_rate={stage_wr:.1%}), moving on"
                             )
                         self._set_stage(self._curriculum_stage + 1)
             elif (self.num_timesteps - self._last_swap_step) >= self.swap_freq:
@@ -288,6 +326,95 @@ class SelfPlayCallback(BaseCallback):
     def _on_rollout_end(self) -> None:
         if self.mode == "curriculum":
             self.logger.record("sumo/curriculum_stage", self._curriculum_stage)
+
+
+class VideoCallback(BaseCallback):
+    """Qualitative videos while training: every ``freq`` timesteps (and at the start) the current
+    policy plays a few bouts, recorded as MP4 (arena view plus both camera images) by
+    ``sumosim.evaluate`` in a separate process, so training does not wait for the rendering.
+
+    Every video uses the same seeds, so videos from different steps show the same situations.
+    Files: ``video_dir/step_<steps>_vs_<opponent>.mp4`` with the bout results in a ``.txt`` next to it.
+    """
+
+    def __init__(self, video_dir: Path, freq: int, opponents: list[str], episodes: int = 2, seed: int = 100,
+                 extra_args: list[str] | None = None, verbose: int = 1) -> None:
+        super().__init__(verbose)
+        self.video_dir = Path(video_dir)
+        self.freq = max(1, freq)
+        self.opponents = opponents
+        self.episodes = episodes
+        self.seed = seed
+        self.extra_args = extra_args or []
+        self._last = 0
+        self._queue: list[tuple[list[str], Path]] = []
+        self._proc: subprocess.Popen | None = None
+        self._log = None
+        self._snapshots: list[Path] = []
+
+    def _record(self) -> None:
+        if self._queue or self._proc is not None:
+            if self.verbose:
+                print(f"[Video] step {self.num_timesteps:,}: previous videos still rendering, skipped")
+            return
+        self.video_dir.mkdir(parents=True, exist_ok=True)
+        snap = self.video_dir / f"policy_step_{self.num_timesteps}.zip"
+        self.model.save(str(snap))
+        self._snapshots.append(snap)
+        for opp in self.opponents:
+            out = self.video_dir / f"step_{self.num_timesteps:08d}_vs_{Path(opp).stem}.mp4"
+            cmd = [sys.executable, "-m", "sumosim.evaluate", str(snap), "--opponent", opp,
+                   "--episodes", str(self.episodes), "--seed", str(self.seed), "--deterministic", "--device", "cpu",
+                   "--record-video", str(out), "--label", f"step {self.num_timesteps:,}", *self.extra_args]
+            self._queue.append((cmd, out.with_suffix(".txt")))
+        self._poll()
+
+    def _poll(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        if self._proc is not None:
+            self._proc = None
+            if self._log is not None:
+                self._log.close()
+                self._log = None
+        if self._queue:
+            cmd, log_path = self._queue.pop(0)
+            self._log = open(log_path, "w")
+            env = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
+            self._proc = subprocess.Popen(cmd, stdout=self._log, stderr=subprocess.STDOUT, env=env)
+        else:
+            # all videos of the snapshot are done: it is no longer needed (checkpoints are kept)
+            while self._snapshots:
+                self._snapshots.pop(0).unlink(missing_ok=True)
+
+    def _on_training_start(self) -> None:
+        self._last = self.num_timesteps
+        self._record()
+
+    def _on_step(self) -> bool:
+        self._poll()
+        if self.num_timesteps - self._last >= self.freq:
+            self._last = self.num_timesteps
+            self._record()
+        return True
+
+    def _drain(self) -> None:
+        while self._queue or self._proc is not None:
+            if self._proc is not None:
+                try:
+                    self._proc.wait(timeout=600)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+            self._poll()
+        self._poll()      # removes the last snapshot
+
+    def _on_training_end(self) -> None:
+        self._drain()
+        if self.num_timesteps > self._last:
+            self._record()
+            self._drain()
+        if self.verbose:
+            print(f"[Video] videos in {self.video_dir}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -312,6 +439,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--opponent-strength", type=float, default=0.85, help="Scripted opponent speed scale")
     parser.add_argument("--swap-freq", type=int, default=50_000, help="Self-play snapshot interval (timesteps)")
+    parser.add_argument("--stage-thresholds", type=str, default="0.50,0.50,0.45",
+                        help="Curriculum: win rates to leave stages 0, 1 and 2")
+    parser.add_argument("--stage-max-steps", type=int, default=500_000,
+                        help="Curriculum: leave a stage after this many timesteps even below its threshold (0 = never)")
+    parser.add_argument("--stationary-prob", type=float, default=0.10,
+                        help="Self-play: share of bouts against a standing opponent")
     parser.add_argument("--max-yaw-jitter", type=float, default=40.0, help="Initial yaw randomization (+/- deg)")
     parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel",
                         help="When a bot is out: a drive wheel beyond the line (default), its centre, or all contacts")
@@ -326,6 +459,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="auto", help="PyTorch device ('auto', 'cpu', 'cuda')")
     parser.add_argument("--save-dir", type=str, default="runs/sumo_lstm", help="Output directory for checkpoints & logs")
     parser.add_argument("--resume", type=str, default=None, help="Checkpoint .zip to continue training from")
+    parser.add_argument("--video-freq", type=int, default=100_000,
+                        help="Record qualitative videos every N timesteps (0 = off)")
+    parser.add_argument("--video-opponents", type=str, default="stationary,mixed,self",
+                        help="Comma-separated opponents for the videos (as in sumosim-eval --opponent)")
+    parser.add_argument("--video-episodes", type=int, default=2, help="Bouts per opponent and video")
     args = parser.parse_args()
     if args.n_stack is None:
         args.n_stack = 1 if args.algo == "lstm" else 4
@@ -416,6 +554,15 @@ def main() -> None:
         ),
     ]
 
+    if args.video_freq > 0:
+        extra = ["--stl-path", args.stl_path, "--img-size", str(args.img_size), "--out-rule", args.out_rule]
+        extra += ["--no-ramp"] if args.no_ramp else ["--ramp-stl-path", args.ramp_stl_path]
+        if args.no_randomize:
+            extra.append("--no-randomize")
+        callbacks.append(VideoCallback(save_dir / "videos", args.video_freq,
+                                       [o.strip() for o in args.video_opponents.split(",") if o.strip()],
+                                       episodes=args.video_episodes, extra_args=extra))
+
     if args.mode in ("self_play", "curriculum"):
         callbacks.append(
             SelfPlayCallback(
@@ -424,6 +571,9 @@ def main() -> None:
                 n_stack=args.n_stack,
                 total_timesteps=args.total_timesteps,
                 swap_freq=args.swap_freq,
+                stage_thresholds=tuple(float(v) for v in args.stage_thresholds.split(",")),
+                stage_max_steps=args.stage_max_steps,
+                stationary_prob=args.stationary_prob,
                 verbose=1,
             )
         )

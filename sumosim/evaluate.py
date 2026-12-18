@@ -11,6 +11,7 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 import imageio.v2 as imageio
 import numpy as np
+from PIL import Image, ImageDraw
 
 from sumosim.env import JetBotSumoEnv
 from sumosim.opponents import PolicyOpponent, load_policy
@@ -40,7 +41,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--human", action="store_true", help="Open live interactive MuJoCo viewer")
     parser.add_argument("--seed", type=int, default=100, help="Evaluation seed")
     parser.add_argument("--device", type=str, default="auto", help="PyTorch device")
+    parser.add_argument("--max-steps", type=int, default=300, help="Control steps per bout (20 per second)")
+    parser.add_argument("--label", type=str, default=None, help="Text drawn in the top left corner of the video")
     return parser.parse_args()
+
+
+def _caption(frame: np.ndarray, text: str) -> np.ndarray:
+    im = Image.fromarray(frame)
+    draw = ImageDraw.Draw(im)
+    w = 8 + 6 * len(text)
+    draw.rectangle([4, 4, 4 + w, 22], fill=(0, 0, 0))
+    draw.text((8, 8), text, fill=(255, 255, 255))
+    return np.asarray(im)
 
 
 def _prepare_model_obs(frames: deque[np.ndarray], expected_shape: tuple[int, ...]) -> np.ndarray:
@@ -84,6 +96,7 @@ def main() -> None:
         render_mode=render_mode,
         randomize=not args.no_randomize,
         out_rule=args.out_rule,
+        max_steps=args.max_steps,
     )
 
     wins = losses = draws = timeouts = 0
@@ -97,10 +110,12 @@ def main() -> None:
         lstm_state = None
         episode_start = np.ones((1,), dtype=bool)
 
+        caption = f"{args.label + ' | ' if args.label else ''}episode {ep + 1}/{args.episodes} vs {args.opponent} " \
+                  f"({info.get('opponent_type')})"
         if args.record_video:
             frame = env.render()
             if frame is not None:
-                frames_out.append(frame)
+                frames_out.append(_caption(frame, caption))
 
         ep_reward = 0.0
         steps = 0
@@ -123,9 +138,11 @@ def main() -> None:
             if args.record_video:
                 frame = env.render()
                 if frame is not None:
-                    frames_out.append(frame)
+                    frames_out.append(_caption(frame, caption))
 
         outcome = info.get("outcome", "unknown")
+        if args.record_video and frames_out:     # hold the last frame for a second, with the result
+            frames_out.extend([_caption(frames_out[-1], f"{caption}: {outcome}")] * 20)
         if outcome == "win":
             wins += 1
         elif outcome == "loss":

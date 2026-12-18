@@ -27,7 +27,11 @@ FACE_OFF = ((-0.20, 0.0, 0.0), (0.15, 0.0, np.pi))
 
 
 def test_gymnasium_check_env() -> None:
-    env = JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="scripted")
+    # check_env wants bit-identical observations for the same seed. The floor reflection is drawn
+    # with blending that is not bit-reproducible on GPUs (re-rendering the same state differs by
+    # +-1 in some pixels), so it is off here; physics and everything else stay as in training.
+    env = JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="scripted",
+                        realism=Realism(floor_reflectance=(0.0, 0.0)))
     try:
         check_env(env, skip_render_check=True)
     finally:
@@ -313,3 +317,374 @@ def test_lstm_smoke_train_and_recurrent_self_play(tmp_path: Path) -> None:
         assert opp._state is not None, "the opponent's LSTM state should be carried between steps"
     finally:
         eval_env.close()
+
+
+def test_recordings_are_found_by_name(tmp_path, monkeypatch) -> None:
+    from sumosim.calibrate import ARENA_RUNS, resolve_recordings
+
+    for name in ARENA_RUNS:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "frames.csv").write_text("frame,t\n")
+    monkeypatch.setenv("SUMOSIM_RECORDINGS", str(tmp_path))
+    assert resolve_recordings([ARENA_RUNS[0]]) == [tmp_path / ARENA_RUNS[0]]
+    assert resolve_recordings([str(tmp_path / ARENA_RUNS[1])]) == [tmp_path / ARENA_RUNS[1]]
+    assert resolve_recordings(["arena"]) == [tmp_path / n for n in ARENA_RUNS]
+    with pytest.raises(FileNotFoundError):
+        resolve_recordings(["2026-01-01_00-00-00"])
+
+
+def test_own_ram_can_be_hidden_from_our_camera_only() -> None:
+    env = JetBotSumoEnv(opponent_mode="stationary", randomize=False, camera_effects=False)
+    try:
+        seen = {}
+        for visible in (True, False):
+            env.reset(seed=0, options={"params": {"own_ram_visible": visible}, "start": FACE_OFF})
+            seen[visible] = env._observe("bot_a").astype(float)
+            # the ram is only hidden while our camera renders: physics and other views keep it
+            assert np.all(env.model.geom_rgba[env._own_ram, 3] > 0)
+            assert env.model.geom_contype[env._own_ram].all()
+        bottom = seen[True][74:], seen[False][74:]
+        assert bottom[0].mean() < bottom[1].mean() - 2.0, "the ram tips darken the bottom edge"
+        assert np.abs(seen[True][:56] - seen[False][:56]).mean() < 0.5, "nothing else changes"
+    finally:
+        env.close()
+
+
+def test_ceiling_is_bright_like_in_the_real_frames() -> None:
+    """Real 84x84 frames: top band ~1.7x brighter than the floor in front of the bot."""
+    env = JetBotSumoEnv(opponent_mode="stationary", randomize=False)
+    try:
+        ratios = []
+        for seed in range(4):
+            obs, _ = env.reset(seed=seed)
+            lum = obs.astype(float) @ np.array([0.299, 0.587, 0.114])
+            ratios.append(lum[:12].mean() / lum[62:78, 30:54].mean())
+        assert 1.3 < float(np.median(ratios)) < 2.3, ratios
+    finally:
+        env.close()
+
+
+def test_training_records_videos(tmp_path: Path) -> None:
+    from sumosim.train import VideoCallback
+
+    vec_env = VecTransposeImage(DummyVecEnv([lambda: JetBotSumoEnv(img_width=84, img_height=84, opponent_mode="stationary")]))
+    model = RecurrentPPO("CnnLstmPolicy", vec_env, n_steps=16, batch_size=16, n_epochs=1, device="cpu", verbose=0,
+                         policy_kwargs=dict(features_extractor_kwargs=dict(features_dim=32), lstm_hidden_size=16,
+                                            net_arch=dict(pi=[16], vf=[16])))
+    cb = VideoCallback(tmp_path / "videos", freq=16, opponents=["stationary"], episodes=1,
+                       extra_args=["--max-steps", "8"], verbose=0)
+    model.learn(total_timesteps=32, callback=cb)
+    vec_env.close()
+    videos = sorted((tmp_path / "videos").glob("*.mp4"))
+    assert videos, sorted(p.name for p in (tmp_path / "videos").iterdir())
+    assert videos[0].name == "step_00000000_vs_stationary.mp4"
+    assert "Wins:" in videos[0].with_suffix(".txt").read_text()
+    assert not list((tmp_path / "videos").glob("*.zip")), "snapshots are removed after rendering"
+
+
+def test_sun_shines_through_the_windows_unless_the_blinds_are_down() -> None:
+    import mujoco
+
+    from sumosim.room import default_layout
+
+    layout = default_layout()
+    layout.arena, layout.arena_jitter = (-3.0, -4.5), 0.0      # bots and people out of the sunlight
+    env = JetBotSumoEnv(opponent_mode="stationary", room_layout=layout)
+    renderer = mujoco.Renderer(env.model, 64, 64)
+    try:
+        # December noon: the sun is due south, 17 deg high; through the middle window it lights the
+        # floor from 0.9 m / tan(17 deg) = 2.9 m inside the wall inwards
+        w = layout.windows[len(layout.windows) // 2]
+        x = layout.x_max - 0.5 * (w.z0 + w.z1) / np.tan(np.radians(17.0))
+        brightness = {}
+        for blinds in (0.0, 1.0):
+            env.reset(seed=3, options={"params": {"outside": "sun", "sun_azimuth_deg": 0.0, "sun_elevation_deg": 17.0,
+                                                  "sun_strength": 8.0, "blinds": blinds, "curtains": 0.0, "n_people": 0}})
+            room_xy, yaw = env._room_pose
+            c, s = np.cos(yaw), np.sin(yaw)
+            point = room_xy + np.array([c * x - s * w.y, s * x + c * w.y])
+            cam = mujoco.MjvCamera()
+            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam.lookat[:] = (point[0], point[1], 0.0)
+            cam.distance, cam.elevation = 0.6, -89.0
+            renderer.update_scene(env.data, camera=cam)
+            brightness[blinds] = renderer.render()[24:40, 24:40].mean()
+        assert brightness[0.0] > 1.5 * brightness[1.0], brightness
+    finally:
+        renderer.close()
+        env.close()
+
+
+def test_arena_and_spectators_are_on_free_floor_in_the_room() -> None:
+    env = JetBotSumoEnv(opponent_mode="stationary")
+    try:
+        for seed in range(5):
+            env.reset(seed=seed)
+            assert env._free_floor(np.zeros(2), env.ring_radius), "arena in the furniture or outside the room"
+            for mid in env._mocap_people:
+                pos = env.data.mocap_pos[mid, :2]
+                if np.linalg.norm(pos) < 50:          # shown (hidden ones are parked far away)
+                    assert env._free_floor(pos, 0.4)
+    finally:
+        env.close()
+
+
+def test_curtains_open_and_close() -> None:
+    env = JetBotSumoEnv(opponent_mode="stationary", randomize=False)
+    try:
+        lay = env.layout
+        lo, hi = lay.window_span()
+        for drawn in (0.0, 1.0):
+            env.reset(seed=0, options={"params": {"curtains": drawn}})
+            spans = sorted((env.model.geom_pos[g, 1] - env.model.geom_size[g, 1], env.model.geom_pos[g, 1] + env.model.geom_size[g, 1])
+                           for g in env._curtains)
+            if drawn:      # together they cover the whole band of windows, without gaps
+                assert spans[0][0] <= lo and spans[-1][1] >= hi
+                assert all(b0 <= a1 + 1e-6 for (_, b0), (a1, _) in zip(spans, spans[1:], strict=False))
+            else:          # open: where they hang in the layout
+                assert [v for sp in spans for v in sp] == pytest.approx(
+                    [v for c in lay.curtains for v in (c.y - c.half_width, c.y + c.half_width)])
+    finally:
+        env.close()
+
+
+def _stacked_windows_layout():
+    from sumosim.room import Window, default_layout
+
+    layout = default_layout()
+    layout.height = 5.0
+    layout.curtains = layout.default_curtains()
+    # an upper row of wide windows over pairs of the lower ones, edges 1 cm off as when drawn by hand
+    lower = layout.windows[:6]
+    for a, b in zip(lower[0::2], lower[1::2], strict=True):
+        y0, y1 = a.y - a.half_width + 0.01, b.y + b.half_width - 0.005
+        layout.windows.append(Window(y=(y0 + y1) / 2, half_width=(y1 - y0) / 2, z0=2.9, z1=4.75))
+    layout.windows.sort(key=lambda w: w.y)
+    layout.check()
+    return layout
+
+
+def test_windows_may_be_stacked_but_not_overlap() -> None:
+    from sumosim.room import Window
+
+    layout = _stacked_windows_layout()
+    layout.windows.append(Window(y=layout.windows[0].y + 0.3, half_width=0.5, z0=1.0, z1=2.0))
+    with pytest.raises(ValueError, match="overlap"):
+        layout.check()
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_south_wall_is_open_at_the_windows(stacked: bool) -> None:
+    from sumosim.room import default_layout
+
+    layout = _stacked_windows_layout() if stacked else default_layout()
+    env = JetBotSumoEnv(opponent_mode="stationary", randomize=False, room_layout=layout)
+    try:
+        m = env.model
+        walls = [g for g, n in enumerate(env._geom_names) if n.startswith("room_wall_px")]
+        for w in layout.windows:
+            for g in walls:
+                y, z = m.geom_pos[g, 1], m.geom_pos[g, 2]
+                sy, sz = m.geom_size[g, 1], m.geom_size[g, 2]
+                overlap_y = min(y + sy, w.y + w.half_width) - max(y - sy, w.y - w.half_width)
+                overlap_z = min(z + sz, w.z1) - max(z - sz, w.z0)
+                assert overlap_y < 0.016 or overlap_z < 1e-3, f"{env._geom_names[g]} covers the window at y = {w.y}"
+        # and closed everywhere else: wall area = wall minus the windows
+        area = sum(4 * m.geom_size[g, 1] * m.geom_size[g, 2] for g in walls)
+        expected = (layout.y_max - layout.y_min + 0.2) * layout.height - sum(2 * w.half_width * (w.z1 - w.z0) for w in layout.windows)
+        assert abs(area - expected) < 0.02 * layout.height
+    finally:
+        env.close()
+
+
+def test_room_layout_survives_json_and_blender(tmp_path: Path) -> None:
+    import json
+    import shutil
+
+    from sumosim.room import Cross, RoomLayout, default_layout, export_blend, import_blend
+
+    layout = default_layout()
+    assert RoomLayout.from_dict(json.loads(layout.to_json())) == layout
+    if shutil.which("blender") is None:
+        pytest.skip("blender not installed")
+    layout.arena = (1.0, -2.0)
+    layout.crosses = [Cross(1.25, -2.1, 30.0), Cross(0.7, -1.8, 45.0, 0.06)]
+    export_blend(tmp_path / "room.blend", layout, 0.795)
+    back = import_blend(tmp_path / "room.blend")
+    assert (back.x_min, back.x_max, back.y_min, back.y_max, back.height) == pytest.approx(
+        (layout.x_min, layout.x_max, layout.y_min, layout.y_max, layout.height))
+    assert back.arena == pytest.approx(layout.arena) and back.arena_jitter == pytest.approx(layout.arena_jitter)
+    assert [v for w in back.windows for v in (w.y, w.half_width, w.z0, w.z1)] == pytest.approx(
+        [v for w in layout.windows for v in (w.y, w.half_width, w.z0, w.z1)])
+    ours = {b.name: b for b in layout.boxes}
+    theirs = {b.name: b for b in back.boxes}
+    assert ours.keys() == theirs.keys()
+    for name, b in ours.items():
+        t = theirs[name]
+        assert t.kind == b.kind and t.pos == pytest.approx(b.pos, abs=1e-3) and t.size == pytest.approx(b.size, abs=1e-3)
+        assert (t.yaw_deg - b.yaw_deg + 180) % 360 - 180 == pytest.approx(0.0, abs=0.01)
+    assert [(c.x, c.y, c.yaw_deg, c.half) for c in back.crosses] == [
+        pytest.approx((c.x, c.y, c.yaw_deg, c.half), abs=1e-3) for c in layout.crosses]
+
+
+def test_crosses_stay_on_the_arena_floor() -> None:
+    from sumosim.room import Cross, default_layout
+
+    lay = default_layout()
+    lay.arena = (-3.0, -4.5)
+    lay.crosses = [Cross(-3.0, -4.15, 45.0), Cross(-2.6, -4.5, 10.0)]
+    rel = np.array([(dx, dy) for dx, dy, _, _ in lay.crosses_in_arena()])
+
+    # nominal: exact layout positions turned with the room
+    nom = JetBotSumoEnv(randomize=False, room_layout=lay)
+    try:
+        nom.reset(seed=0)
+        pos = np.array([nom.data.mocap_pos[m][:2] for m in nom._mocap_crosses])
+        _, yaw = nom._room_pose
+        R = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
+        np.testing.assert_allclose(pos, rel @ R.T, atol=1e-9)
+    finally:
+        nom.close()
+
+    # randomised: independent positions inside the ring (sometimes hidden), so they are not fixed landmarks
+    env = JetBotSumoEnv(randomize=True, room_layout=lay)
+    try:
+        seen_rel = []
+        hidden = 0
+        for seed in range(20):
+            env.reset(seed=seed)
+            _, yaw = env._room_pose
+            R = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
+            for m, (_, _, _, half) in zip(env._mocap_crosses, lay.crosses_in_arena(), strict=True):
+                p = env.data.mocap_pos[m][:2]
+                if np.linalg.norm(p) > 3:
+                    hidden += 1
+                else:
+                    assert np.linalg.norm(p) + half < ARENA_RADIUS
+                    seen_rel.append(tuple(np.round(p @ R, 3)))
+        assert len(seen_rel) >= 15 and hidden >= 3
+        assert len(set(seen_rel)) > 10
+    finally:
+        env.close()
+
+
+
+def test_floor_markings_stay_outside_the_arena_and_in_the_room() -> None:
+    """No foreign marking, tape or cable in our ring."""
+    import mujoco
+
+    env = JetBotSumoEnv(randomize=True)
+    m, d = env.model, env.data
+    lay = env.layout
+    names = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "" for g in range(m.ngeom)]
+    decor = [(g, 2 if names[g].startswith("cable") else 0) for g in range(m.ngeom)       # long axis: capsule z, box x
+             if names[g].startswith(("cable", "tape"))]
+    shown = 0
+    for seed in range(12):
+        env.reset(seed=seed)
+        for g, axis in decor:
+            R = d.geom_xmat[g].reshape(3, 3)
+            half = m.geom_size[g, 1 if axis == 2 else 0]
+            p0, p1 = (d.geom_xpos[g, :2] + k * R[:2, axis] * half for k in (-1, 1))
+            t = np.clip(-(p0 @ (p1 - p0)) / max((p1 - p0) @ (p1 - p0), 1e-12), 0, 1)
+            assert np.linalg.norm(p0 + t * (p1 - p0)) > ARENA_RADIUS + 0.1, names[g]
+        room_xy, yaw = env._room_pose
+        c, s = np.cos(yaw), np.sin(yaw)
+        for mid, gids in zip(env._mocap_marks, env._mark_geoms, strict=True):
+            vis = gids[m.geom_rgba[gids, 3] > 0]
+            shown += len(vis) > 0
+            body = m.body_mocapid.tolist().index(mid)
+            for g in vis:
+                want = np.zeros(9)
+                mujoco.mju_quat2Mat(want, m.geom_quat[g])
+                np.testing.assert_allclose(d.geom_xmat[g].reshape(3, 3), d.xmat[body].reshape(3, 3) @ want.reshape(3, 3),
+                                           atol=1e-6)                       # each piece really has its own turn
+                R = d.geom_xmat[g].reshape(3, 3)
+                p0, p1 = (d.geom_xpos[g, :2] + k * R[:2, 0] * m.geom_size[g, 0] for k in (-1, 1))
+                t = np.clip(-(p0 @ (p1 - p0)) / max((p1 - p0) @ (p1 - p0), 1e-12), 0, 1)
+                assert np.linalg.norm(p0 + t * (p1 - p0)) > ARENA_RADIUS + 0.1
+                for q in (p0, p1):
+                    x, y = c * (q[0] - room_xy[0]) + s * (q[1] - room_xy[1]), -s * (q[0] - room_xy[0]) + c * (q[1] - room_xy[1])
+                    assert lay.x_min < x < lay.x_max and lay.y_min < y < lay.y_max
+    assert shown > 20
+    env.close()
+
+def test_jetbot_mesh_and_camera_are_inside_its_collision_boxes() -> None:
+    """Nothing may reach into the visible JetBot or the lens (no clipping in the camera images)."""
+    import mujoco
+
+    from sumosim.realism import CAMERA_POS
+    from sumosim.scene import WHEEL_X, WHEEL_Z
+
+    env = JetBotSumoEnv(randomize=False)
+    m = env.model
+    gid = {n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"bot_a_{n}") for n in
+           ("jetbot_mesh", "jetbot_top", "jetbot_body", "jetbot_upper", "jetbot_crown", "jetbot_camera")}
+    boxes = [(m.geom_pos[gid[n]], m.geom_size[gid[n]]) for n in ("jetbot_body", "jetbot_upper", "jetbot_crown", "jetbot_camera")]
+
+    def inside(p, margin):
+        return any(np.all(np.abs(p - c) <= s + margin) for c, s in boxes)
+
+    assert inside(np.array(CAMERA_POS), -0.005)          # the lens is at least 5 mm inside
+    for name in ("jetbot_mesh", "jetbot_top"):
+        g = gid[name]
+        mid = m.geom_dataid[g]
+        v = m.mesh_vert[m.mesh_vertadr[mid]:m.mesh_vertadr[mid] + m.mesh_vertnum[mid]]
+        R = np.zeros(9)
+        mujoco.mju_quat2Mat(R, m.geom_quat[g])
+        v = v @ R.reshape(3, 3).T + m.geom_pos[g]        # in the chassis frame
+        wheel = (np.abs(v[:, 1]) > 0.050) & (np.hypot(v[:, 0] - WHEEL_X, v[:, 2] - WHEEL_Z) < 0.036)
+        # under the body box (caster mounts, below 13 mm) only the footprint counts: nothing gets under it
+        low = v[:, 2] < 0.013
+        body_c, body_s = boxes[0]
+        out = [p for p in v[~wheel & ~low] if not inside(p, 0.004)]
+        out += [p for p in v[~wheel & low] if np.any(np.abs(p[:2] - body_c[:2]) > body_s[:2] + 0.004)]
+        assert len(out) == 0, f"{name}: {len(out)} vertices outside the collision boxes, e.g. {out[:3]}"
+    env.close()
+
+
+def test_desk_rows_have_four_legs_and_a_chair_per_monitor() -> None:
+    from sumosim.room import CHAIR_ORANGE, desk_row
+
+    row = desk_row("row", (0.0, 0.0), 90.0, n=3, double=True, monitors=(2, 0), chairs=(CHAIR_ORANGE, None), end_length=1.2)
+    tops = [b for b in row if b.name.endswith("_top")]
+    assert len(tops) == 2 * 3 + 2                       # both sides and the end tables
+    for top in tops:
+        desk = top.name[: -len("_top")]
+        assert sum(b.name.startswith(desk + "_leg") for b in row) == 4
+    screens = [b for b in row if "_screen" in b.name]
+    seats = [b for b in row if b.name.endswith("_seat")]
+    assert len(screens) == len(seats) == 3 * 2          # first side only
+    assert all(b.group == "row" for b in row)
+    # the row runs along +y (90 deg) from the origin: 3 desks of 1.6 m and the 1.2 m end table
+    ys = [b.pos[1] + s * b.size[0] for b in tops for s in (-1, 1)]
+    assert min(ys) == pytest.approx(0.0, abs=1e-3) and max(ys) == pytest.approx(3 * 1.6 + 1.2, abs=1e-3)
+
+
+def test_desk_rows_survive_blender_as_groups(tmp_path: Path) -> None:
+    import shutil
+
+    from sumosim.room import default_layout, desk_row, export_blend, import_blend
+
+    if shutil.which("blender") is None:
+        pytest.skip("blender not installed")
+    layout = default_layout()
+    layout.boxes += desk_row("Reihe", (-2.0, 3.0), 180.0, n=2, double=True, rail=True)
+    export_blend(tmp_path / "room.blend", layout, 0.795)
+    back = import_blend(tmp_path / "room.blend")
+    assert [(b.name, b.group, b.kind) for b in back.boxes] == [(b.name, b.group, b.kind) for b in layout.boxes]
+    for a, b in zip(layout.boxes, back.boxes, strict=True):
+        assert b.pos == pytest.approx(a.pos, abs=1e-3) and b.size == pytest.approx(a.size, abs=1e-3)
+        assert (b.yaw_deg - a.yaw_deg + 180) % 360 - 180 == pytest.approx(0.0, abs=0.01)
+
+
+def test_blender_errors_are_reported(tmp_path: Path) -> None:
+    import shutil
+
+    from sumosim.room import import_blend
+
+    if shutil.which("blender") is None:
+        pytest.skip("blender not installed")
+    (tmp_path / "empty.blend").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="Blender failed"):
+        import_blend(tmp_path / "empty.blend")

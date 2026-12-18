@@ -42,16 +42,22 @@ from sumosim.opponents import (
     make_mixed_opponent,
 )
 from sumosim.realism import CAMERA_POS, MOTOR_REF_VOLTAGE, Realism
+from sumosim.room import RoomLayout, geom_name, load_layout
 from sumosim.scene import (
     DEFAULT_RAMP_STL_PATH,
     DEFAULT_STL_PATH,
     HIDDEN_POS,
     N_CABLES,
-    N_CROSSES,
     N_SEATED,
+    N_SLATS,
     N_STANDING,
     N_TAPES,
+    CABLE_POINTS,
+    TAPE_HALF_LENGTH,
+    MARK_SEGMENTS,
+    N_MARKS,
     OPPONENT_LOOKS,
+    RING_LINE_WIDTH,
     RING_RADIUS,
     build_sumo_mjcf,
 )
@@ -62,12 +68,13 @@ LOOK_GROUPS = ("jetbot", "ram", "shell", "lowbot")
 COM = {"jetbot_ram": (0.024, 0.040), "jetbot": (0.008, 0.040), "shell": (0.0, 0.055), "lowbot": (0.0, 0.035)}
 
 # colour palettes for the randomised look (RGB 0..1)
-GREENS = [(0.36, 0.72, 0.24), (0.30, 0.65, 0.20), (0.45, 0.78, 0.30), (0.25, 0.55, 0.22)]
+# the JetBot chassis green as it looks in the recordings: a muted yellow-green, not lime
+GREENS = [(0.50, 0.64, 0.42), (0.45, 0.60, 0.38), (0.55, 0.68, 0.46), (0.42, 0.56, 0.36)]
 RAM_COLOURS = [(0.12, 0.12, 0.13), (0.25, 0.25, 0.27), (0.85, 0.85, 0.85), (0.80, 0.20, 0.15),
                (0.15, 0.30, 0.75), (0.90, 0.55, 0.10), (0.30, 0.65, 0.25), (0.90, 0.85, 0.20)]
-SHIRTS = [(0.08, 0.08, 0.09), (0.25, 0.25, 0.27), (0.12, 0.16, 0.30), (0.30, 0.32, 0.22), (0.40, 0.12, 0.14),
-          (0.65, 0.65, 0.66), (0.85, 0.85, 0.85), (0.20, 0.30, 0.45), (0.45, 0.38, 0.30)]
-PANTS = [(0.18, 0.25, 0.42), (0.25, 0.33, 0.50), (0.08, 0.08, 0.09), (0.30, 0.30, 0.32), (0.55, 0.48, 0.38)]
+SHIRTS = [(0.10, 0.10, 0.11), (0.20, 0.20, 0.22), (0.14, 0.17, 0.26), (0.26, 0.27, 0.22), (0.34, 0.16, 0.17),
+          (0.42, 0.42, 0.43), (0.58, 0.56, 0.52), (0.18, 0.24, 0.34), (0.34, 0.30, 0.26)]
+PANTS = [(0.16, 0.22, 0.34), (0.24, 0.30, 0.42), (0.09, 0.09, 0.10), (0.22, 0.22, 0.24), (0.36, 0.32, 0.28)]
 SHOES = [(0.92, 0.92, 0.92)] * 7 + [(0.10, 0.10, 0.10)] * 2 + [(0.55, 0.55, 0.58)]
 SKIN = [(0.90, 0.72, 0.60), (0.80, 0.60, 0.46), (0.62, 0.45, 0.33), (0.42, 0.30, 0.22)]
 CHAIRS = [(0.08, 0.08, 0.09), (0.20, 0.20, 0.22), (0.15, 0.20, 0.35)]
@@ -87,6 +94,66 @@ def camera_quat(pitch: float, roll: float) -> np.ndarray:
     q = np.zeros(4)
     mujoco.mju_mat2Quat(q, mat.flatten())
     return q
+
+
+MARK_PROB = 0.6           # chance per marking and episode
+MARK_CLEARANCE = 0.12     # m between the arena line and the nearest other marking
+
+
+def _dir(yaw: np.ndarray) -> np.ndarray:
+    return np.stack([np.cos(yaw), np.sin(yaw)], -1)
+
+
+def _clear_of_arena(segs: np.ndarray, pos: np.ndarray, yaw: float, min_r: float) -> bool:
+    """Whether straight pieces (x0, y0, x1, y1 in a body frame at pos, yaw) all stay min_r or more
+    from the arena centre."""
+    if len(segs) == 0:
+        return True
+    c, s = math.cos(yaw), math.sin(yaw)
+    rot = np.array([[c, s], [-s, c]])
+    a, b = segs[:, :2] @ rot + pos, segs[:, 2:] @ rot + pos
+    ab = b - a
+    t = np.clip(-(a * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0.0, 1.0)
+    return bool(np.min(np.linalg.norm(a + t[:, None] * ab, axis=1)) >= min_r)
+
+
+def random_marking(rng: np.random.Generator, n_max: int) -> np.ndarray:
+    """A white floor marking as straight pieces (x, y, half length, yaw, half width), centred on 0:
+    a tape strip, a dashed line, parallel lines, an arc, a circle, a rectangle or a zigzag."""
+    kind = rng.choice(["line", "dashed", "parallel", "arc", "circle", "rect", "zigzag"])
+    w = rng.uniform(0.008, 0.022)
+    segs = []                                     # (x0, y0, x1, y1)
+    if kind == "line":
+        L = rng.uniform(0.3, 3.0)
+        segs = [(-L / 2, 0, L / 2, 0)]
+    elif kind == "dashed":
+        n, dash, gap = int(rng.integers(4, 11)), rng.uniform(0.08, 0.3), rng.uniform(0.05, 0.25)
+        segs = [(i * (dash + gap), 0, i * (dash + gap) + dash, 0) for i in range(n)]
+    elif kind == "parallel":
+        n, L, sp = int(rng.integers(2, 4)), rng.uniform(0.5, 2.5), rng.uniform(0.06, 0.4)
+        segs = [(0, i * sp, L, i * sp) for i in range(n)]
+    elif kind in ("arc", "circle"):
+        r = rng.uniform(0.25, 2.0) if kind == "arc" else rng.uniform(0.3, 1.2)
+        span = rng.uniform(np.radians(40), np.radians(300)) if kind == "arc" else 2 * np.pi
+        n = int(np.clip(np.ceil(span * r / 0.08), 3, n_max))
+        th = rng.uniform(0, 2 * np.pi) + np.linspace(0, span, n + 1)
+        segs = [(r * np.cos(a), r * np.sin(a), r * np.cos(b), r * np.sin(b)) for a, b in zip(th[:-1], th[1:], strict=True)]
+    elif kind == "rect":
+        a, b = rng.uniform(0.3, 2.0, 2) / 2
+        segs = [(-a, -b, a, -b), (a, -b, a, b), (a, b, -a, b), (-a, b, -a, -b)]
+    else:                                         # zigzag, like the letters and tracks on the lab floor
+        n, x, y = int(rng.integers(3, 7)), 0.0, 0.0
+        for i in range(n):
+            L, ang = rng.uniform(0.15, 0.6), (1 if i % 2 else -1) * rng.uniform(np.radians(30), np.radians(80))
+            segs.append((x, y, x + L * np.cos(ang), y + L * np.sin(ang)))
+            x, y = segs[-1][2], segs[-1][3]
+    s = np.array(segs[:n_max], float)
+    s[:, [0, 2]] -= (s[:, [0, 2]].min() + s[:, [0, 2]].max()) / 2
+    s[:, [1, 3]] -= (s[:, [1, 3]].min() + s[:, [1, 3]].max()) / 2
+    mid = (s[:, :2] + s[:, 2:]) / 2
+    half = np.hypot(s[:, 2] - s[:, 0], s[:, 3] - s[:, 1]) / 2 + (0.6 * w if kind in ("arc", "circle", "rect", "zigzag") else 0.0)
+    yaw = np.arctan2(s[:, 3] - s[:, 1], s[:, 2] - s[:, 0])
+    return np.column_stack([mid, half, yaw, np.full(len(s), w)])
 
 
 class JetBotSumoEnv(gym.Env):
@@ -130,6 +197,8 @@ class JetBotSumoEnv(gym.Env):
         render_height: int = 480,
         show_camera_insets: bool = True,
         cast_shadows: bool = False,
+        stationary_prob: float = 0.0,
+        room_layout: RoomLayout | str | Path | None = None,
     ) -> None:
         super().__init__()
 
@@ -158,6 +227,7 @@ class JetBotSumoEnv(gym.Env):
         self.render_width = int(render_width)
         self.render_height = int(render_height)
         self.show_camera_insets = bool(show_camera_insets)
+        self.layout = room_layout if isinstance(room_layout, RoomLayout) else load_layout(room_layout)
 
         # pinhole render that covers every fisheye lens the randomisation can produce
         r = self.realism
@@ -171,6 +241,7 @@ class JetBotSumoEnv(gym.Env):
             camera_fovy=cam_fovy,
             offscreen=(max(cam_w, self.render_width, 800), max(cam_h, self.render_height, 600)),
             cast_shadows=cast_shadows,
+            room_layout=self.layout,
         )
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
@@ -195,6 +266,11 @@ class JetBotSumoEnv(gym.Env):
             self._opponent = opponent_controller
         else:
             self._opponent = self._make_opponent(opponent_mode, opponent_strength)
+        # share of episodes in which the opponent just stands, whatever the controller is (self-play:
+        # the policy must still win against a passive opponent instead of relying on its reactions)
+        self.stationary_prob = float(stationary_prob)
+        self._stationary = StationaryOpponent()
+        self._episode_opponent: OpponentController = self._opponent
 
         self.episode_params: dict[str, Any] = {}
         self._step_count = 0
@@ -244,11 +320,14 @@ class JetBotSumoEnv(gym.Env):
         self._def_contype = m.geom_contype.copy()
         self._def_conaff = m.geom_conaffinity.copy()
         self._def_light = m.light_diffuse.copy()
+        self._def_spec = m.light_specular.copy()
 
         # the floor's friction must not dominate (MuJoCo takes the larger of the two geoms)
         self._floor = self._id(G, "floor")
         m.geom_friction[self._floor, 0] = 0.05
         self._floor_mat = self._id(mujoco.mjtObj.mjOBJ_MATERIAL, "floor_mat")
+        self._ceiling_mat = self._id(mujoco.mjtObj.mjOBJ_MATERIAL, "ceiling_mat")
+        self._own_ram = self._look_geoms["bot_a"]["ram"]   # hidden in our camera in some episodes
 
         def mocap(name: str) -> int:
             return int(m.body_mocapid[self._id(B, name)])
@@ -257,18 +336,33 @@ class JetBotSumoEnv(gym.Env):
         self._mocap_people = [mocap(f"person{i}") for i in range(N_SEATED + N_STANDING)]
         self._mocap_cables = [mocap(f"cable{i}") for i in range(N_CABLES)]
         self._mocap_tapes = [mocap(f"tape{i}") for i in range(N_TAPES)]
-        self._mocap_crosses = [mocap(f"cross{i}") for i in range(N_CROSSES)]
         self._mocap_ring2 = mocap("ring2")
+        self._mocap_marks = [mocap(f"mark{i}") for i in range(N_MARKS)]
+        self._mark_geoms = [np.array([self._id(G, f"mark{i}_{j}") for j in range(MARK_SEGMENTS)]) for i in range(N_MARKS)]
+        self._mocap_crosses = [mocap(f"cross{i}") for i in range(len(self.layout.crosses))]
 
         def geoms_like(prefix: str, part: str) -> list[int]:
             return [g for g, n in enumerate(self._geom_names) if n.startswith(prefix) and f"_{part}" in n]
 
         self._person_parts = [{part: geoms_like(f"person{i}_", part) for part in ("shirt", "pants", "shoes", "skin", "chair")}
                               for i in range(N_SEATED + N_STANDING)]
-        self._room_walls = [g for g, n in enumerate(self._geom_names) if n.startswith("room_wall")]
-        self._room_cabinets = [g for g, n in enumerate(self._geom_names) if n.startswith("room_cabinet")]
-        self._room_devices = [g for g, n in enumerate(self._geom_names) if "_dev" in n and n.startswith("room_bench")]
-        self._lines = [g for g, n in enumerate(self._geom_names) if n in ("arena_line", "ring2_line") or n.startswith("tape")]
+        self._room_walls = [g for g, n in enumerate(self._geom_names)
+                            if n.startswith("room_wall_") and "_frame" not in n]
+        self._room_boxes = {kind: [(self._id(G, geom_name(i, b)), np.array(b.rgba[:3])) for i, b in enumerate(self.layout.boxes)
+                                   if b.kind == kind] for kind in ("furniture", "cabinet", "device")}
+        self._lines = [g for g, n in enumerate(self._geom_names)
+                       if n in ("arena_line", "ring2_line") or n.startswith(("tape", "mark"))]
+        # light from outside: window panes (the sky), blinds, sun and daylight
+        self._windows = [g for g, n in enumerate(self._geom_names) if n.startswith("room_window")]
+        self._window_mat = self._id(mujoco.mjtObj.mjOBJ_MATERIAL, "window_mat")
+        self._slats = [[self._id(G, f"room_slat{j}_{k}") for k in range(N_SLATS)] for j in range(len(self._windows))]
+        self._curtains = [self._id(G, f"room_curtain{k}") for k in range(len(self.layout.curtains))]
+        self._room_pose = (np.zeros(2), 0.0)
+        # footprints of everything standing on the floor (x, y, cos yaw, sin yaw, half x, half y)
+        self._floor_boxes = np.array([(b.pos[0], b.pos[1], math.cos(math.radians(b.yaw_deg)), math.sin(math.radians(b.yaw_deg)),
+                                       b.size[0], b.size[1]) for b in self.layout.floor_boxes()], float).reshape(-1, 6)
+        self._sun = self._id(mujoco.mjtObj.mjOBJ_LIGHT, "sun")
+        self._daylight = self._id(mujoco.mjtObj.mjOBJ_LIGHT, "daylight")
 
     @staticmethod
     def _make_opponent(mode: str, strength: float) -> OpponentController:
@@ -289,7 +383,18 @@ class JetBotSumoEnv(gym.Env):
     def set_opponent(self, controller: OpponentController) -> None:
         """Replace the opponent controller dynamically."""
         self._opponent = controller
+        self._episode_opponent = controller
         self._opponent.reset(self.np_random)
+
+    def set_stationary_prob(self, prob: float) -> None:
+        """Share of the following episodes with a standing opponent instead of the controller."""
+        self.stationary_prob = float(prob)
+
+    def _opponent_is_stationary(self) -> bool:
+        """Whether this episode's opponent just stands (also the idle pick of a mixed opponent)."""
+        opp = self._episode_opponent
+        opp = getattr(opp, "current", opp)
+        return isinstance(opp, StationaryOpponent)
 
     def set_opponent_mode(self, mode: str, strength: float = 0.85) -> None:
         """Switch opponent to one of the built-in heuristic modes."""
@@ -362,6 +467,8 @@ class JetBotSumoEnv(gym.Env):
             look = self._look_geoms[prefix]
             green = GREENS[rng.integers(len(GREENS))]
             self._set_rgb([g for g in look["jetbot"] if names[g].endswith("_mesh")], green, rng, 0.08)
+            v = rng.uniform(0.06, 0.16)     # board, heat sink, cables, camera plate
+            self._set_rgb([g for g in look["jetbot"] if names[g].endswith("_top")], (v, v, v * 1.05), rng, 0.05)
             if prefix == "bot_a":   # our ram is black
                 v = rng.uniform(0.05, 0.16)
                 self._set_rgb(look["ram"], (v, v, v * 1.04), rng, 0.04)
@@ -392,22 +499,39 @@ class JetBotSumoEnv(gym.Env):
         m, d = self.model, self.data
         R = self.ring_radius
         hidden = np.array(HIDDEN_POS)
-        # the room around the arena
-        d.mocap_pos[self._mocap_room] = (rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), 0.0)
-        d.mocap_quat[self._mocap_room] = _yaw_quat(rng.uniform(0, 2 * np.pi))
+        # the room around the arena: the arena where the layout has it (+- its jitter), the room
+        # turned about it at random
+        lay = self.layout
+        yaw = float(rng.uniform(0, 2 * np.pi))
+        ax, ay = np.asarray(lay.arena) + rng.uniform(-lay.arena_jitter, lay.arena_jitter, 2)
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        room_xy = -np.array([c * ax - s_ * ay, s_ * ax + c * ay])
+        self._room_pose = (room_xy, yaw)
+        d.mocap_pos[self._mocap_room] = (room_xy[0], room_xy[1], 0.0)
+        d.mocap_quat[self._mocap_room] = _yaw_quat(yaw)
         m.mat_reflectance[self._floor_mat] = p["floor_reflectance"]
+        m.mat_specular[self._floor_mat] = p["floor_specular"]
+        m.mat_shininess[self._floor_mat] = p["floor_shininess"]
+        m.mat_emission[self._ceiling_mat] = p["ceiling_glow"]
         if self.randomize:
-            m.light_diffuse[:] = self._def_light * rng.uniform(0.75, 1.25)
-            m.geom_rgba[self._floor, :3] = np.clip(np.array([0.66, 0.69, 0.67]) * rng.uniform(0.8, 1.2) * rng.uniform(0.95, 1.05, 3), 0, 1)
-            wall = np.array([0.62, 0.60, 0.59]) * rng.uniform(0.85, 1.1) * rng.uniform(0.95, 1.05, 3)
+            lscale = rng.uniform(0.75, 1.25)
+            m.light_diffuse[:] = self._def_light * lscale
+            m.light_specular[:] = self._def_spec * lscale * rng.uniform(0.8, 1.2)
+            m.geom_rgba[self._floor, :3] = np.clip(np.array([0.60, 0.60, 0.60]) * rng.uniform(0.84, 1.16) * rng.uniform(0.95, 1.05, 3), 0, 1)
+            fr = float(rng.uniform(0.36, 0.68))
+            m.mat_texrepeat[self._floor_mat] = (fr, fr)
+            wall = np.array(lay.wall_rgba[:3]) * rng.uniform(0.85, 1.1) * rng.uniform(0.95, 1.05, 3)
             self._set_rgb(self._room_walls, wall)
-            for g in self._room_cabinets:
-                self._set_rgb([g], np.array([0.82, 0.82, 0.80]) * rng.uniform(0.6, 1.15))
-            for g in self._room_devices:
+            for g, rgb in self._room_boxes["furniture"]:
+                self._set_rgb([g], rgb * rng.uniform(0.85, 1.1))
+            for g, rgb in self._room_boxes["cabinet"]:
+                self._set_rgb([g], rgb * rng.uniform(0.6, 1.15))
+            for g, _ in self._room_boxes["device"]:
                 self._set_rgb([g], np.array(SHIRTS[rng.integers(len(SHIRTS))]))
             line = rng.uniform(0.88, 0.98)
             for g in self._lines:
                 m.geom_rgba[g, :3] = (line, line, line)
+        self._apply_outside(p)
 
         # spectators: seated ones with their feet 10..60 cm outside the line, standing ones further out
         n = p["n_people"]
@@ -423,7 +547,7 @@ class JetBotSumoEnv(gym.Env):
                     ang = rng.uniform(0, 2 * np.pi)
                     rad = rng.uniform(R + 1.0, R + 2.6) if seated else rng.uniform(R + 0.45, R + 2.8)
                     pos = np.array([rad * math.cos(ang), rad * math.sin(ang)])
-                    if all(np.linalg.norm(pos - q) > 0.8 for q in placed):
+                    if self._free_floor(pos, 0.45) and all(np.linalg.norm(pos - q) > 0.8 for q in placed):
                         ok = True
                         break
             if ok:
@@ -440,30 +564,158 @@ class JetBotSumoEnv(gym.Env):
             else:
                 d.mocap_pos[mid] = hidden + (i, 0, 0)
 
-        def place(mid: int, show: bool, r_lo: float, r_hi: float, k: int) -> None:
-            if not show:
-                d.mocap_pos[mid] = hidden + (0, 20 + k, 0)
-                return
-            ang = rng.uniform(0, 2 * np.pi)
-            rad = rng.uniform(r_lo, r_hi)
-            d.mocap_pos[mid] = (rad * math.cos(ang), rad * math.sin(ang), 0.0)
-            d.mocap_quat[mid] = _yaw_quat(rng.uniform(0, 2 * np.pi))
+        cable = np.array([(*a, *b) for a, b in zip(CABLE_POINTS[:-1], CABLE_POINTS[1:], strict=True)])
+        tape = np.array([(-TAPE_HALF_LENGTH, 0.0, TAPE_HALF_LENGTH, 0.0)])
+
+        def place(mid: int, show: bool, r_lo: float, r_hi: float, k: int, margin: float, segs: np.ndarray) -> None:
+            """Somewhere on free floor around the arena; no piece of it (segs, body frame) inside our line."""
+            for _ in range(30 if show else 0):
+                ang = rng.uniform(0, 2 * np.pi)
+                rad = rng.uniform(r_lo, r_hi)
+                yaw = rng.uniform(0, 2 * np.pi)
+                pos = np.array([rad * math.cos(ang), rad * math.sin(ang)])
+                if self._free_floor(pos, margin) and _clear_of_arena(segs, pos, yaw, R + MARK_CLEARANCE):
+                    d.mocap_pos[mid] = (pos[0], pos[1], 0.0)
+                    d.mocap_quat[mid] = _yaw_quat(yaw)
+                    return
+            d.mocap_pos[mid] = hidden + (0, 20 + k, 0)
 
         for k, mid in enumerate(self._mocap_cables):
-            place(mid, rng.random() < 0.45, R + 0.1, R + 1.2, k)
+            place(mid, rng.random() < 0.45, R + 0.2, R + 1.6, k, 0.3, cable)
         for k, mid in enumerate(self._mocap_tapes):
-            place(mid, rng.random() < 0.4, R + 0.6, R + 3.0, 10 + k)
-        place(self._mocap_ring2, rng.random() < 0.5, 2 * R + 0.4, 2 * R + 2.2, 30)
-        # red crosses inside the arena (start marks?), symmetric about the centre
-        ang = rng.uniform(0, np.pi)
-        rad = rng.uniform(0.18, 0.45)
-        for k, mid in enumerate(self._mocap_crosses):
-            if rng.random() < 0.7:
-                s = 1 if k == 0 else -1
-                d.mocap_pos[mid] = (s * rad * math.cos(ang), s * rad * math.sin(ang), 0.0)
-                d.mocap_quat[mid] = _yaw_quat(rng.uniform(0, np.pi / 2))
+            place(mid, rng.random() < 0.4, R + 0.6, R + 3.0, 10 + k, 0.5, tape)
+        # the second arena: its nearest point is |pos| - R from our centre
+        place(self._mocap_ring2, rng.random() < 0.5, 2 * R + 0.4, 2 * R + 2.2, 30, R + 0.1, np.zeros((0, 4)))
+        self._place_markings(rng)
+        # the red crosses: nominal layout positions when randomize=False; otherwise randomised in
+        # position, yaw and visibility inside the arena so the policy cannot use them as landmarks
+        _, room_yaw = self._room_pose
+        c, s_ = math.cos(room_yaw), math.sin(room_yaw)
+        placed_crosses: list[np.ndarray] = []
+        for k, (mid, (dx, dy, cyaw, half)) in enumerate(zip(self._mocap_crosses, self.layout.crosses_in_arena(), strict=True)):
+            if not self.randomize:
+                d.mocap_pos[mid] = (c * dx - s_ * dy, s_ * dx + c * dy, 0.0)
+                d.mocap_quat[mid] = _yaw_quat(room_yaw + cyaw)
+            elif rng.random() < 0.70:
+                max_r = max(0.0, R - RING_LINE_WIDTH - half - 0.03)
+                pos = None
+                for _ in range(25):
+                    ang = rng.uniform(0.0, 2.0 * np.pi)
+                    rad = math.sqrt(rng.uniform(0.0, 1.0)) * max_r
+                    cand = np.array([rad * math.cos(ang), rad * math.sin(ang)])
+                    if all(np.linalg.norm(cand - q) >= 2.0 * half + 0.06 for q in placed_crosses):
+                        pos = cand
+                        break
+                if pos is not None:
+                    placed_crosses.append(pos)
+                    d.mocap_pos[mid] = (pos[0], pos[1], 0.0)
+                    d.mocap_quat[mid] = _yaw_quat(rng.uniform(0.0, 2.0 * np.pi))
+                else:
+                    d.mocap_pos[mid] = hidden + (0, 40 + k, 0)
             else:
                 d.mocap_pos[mid] = hidden + (0, 40 + k, 0)
+
+    def _place_markings(self, rng: np.random.Generator) -> None:
+        """Other white floor markings around the arena (the lab floor has line-following tracks, a
+        second arena, tape ...), new shapes every episode, so the policy learns to go by its own ring
+        only. They never reach into the arena: every piece stays MARK_CLEARANCE outside the line."""
+        m, d = self.model, self.data
+        R = self.ring_radius
+        room_xy, room_yaw = self._room_pose
+        rc, rs = math.cos(room_yaw), math.sin(room_yaw)
+        lay = self.layout
+        for k, (mid, gids) in enumerate(zip(self._mocap_marks, self._mark_geoms, strict=True)):
+            m.geom_rgba[gids, 3] = 0.0
+            d.mocap_pos[mid] = np.array(HIDDEN_POS) + (0, 50 + k, 0)
+            if rng.random() >= MARK_PROB:
+                continue
+            segs = random_marking(rng, len(gids))
+            for _ in range(25):
+                ang, rad, yaw = rng.uniform(0, 2 * np.pi), rng.uniform(R + 0.3, R + 3.5), rng.uniform(0, 2 * np.pi)
+                centre = np.array([rad * math.cos(ang), rad * math.sin(ang)])
+                ends_local = np.concatenate([segs[:, :2] - _dir(segs[:, 3]) * segs[:, 2:3],
+                                             segs[:, :2] + _dir(segs[:, 3]) * segs[:, 2:3]], 1)
+                if not _clear_of_arena(ends_local, centre, yaw, R + MARK_CLEARANCE + float(segs[0, 4])):
+                    continue
+                c, s_ = math.cos(yaw), math.sin(yaw)
+                ends = ends_local.reshape(-1, 2) @ np.array([[c, s_], [-s_, c]]) + centre - room_xy   # room frame
+                x, y = rc * ends[:, 0] + rs * ends[:, 1], -rs * ends[:, 0] + rc * ends[:, 1]
+                if not np.all((lay.x_min + 0.05 < x) & (x < lay.x_max - 0.05) & (lay.y_min + 0.05 < y) & (y < lay.y_max - 0.05)):
+                    continue
+                n = len(segs)
+                m.geom_pos[gids[:n], 0], m.geom_pos[gids[:n], 1] = segs[:, 0], segs[:, 1]
+                m.geom_size[gids[:n], 0], m.geom_size[gids[:n], 1] = segs[:, 2], segs[:, 4]
+                for g, sy in zip(gids[:n], segs[:, 3], strict=True):
+                    m.geom_quat[g] = _yaw_quat(sy)
+                # mj_setConst (in reset) marks pieces "in the body's frame" while their quat is the unit one;
+                # that shortcut would ignore the new geom_pos/geom_quat
+                m.geom_sameframe[gids] = mujoco.mjtSameFrame.mjSAMEFRAME_NONE
+                m.geom_rgba[gids[:n], 3] = 1.0
+                d.mocap_pos[mid] = (centre[0], centre[1], 0.0)
+                d.mocap_quat[mid] = _yaw_quat(yaw)
+                break
+
+    def _free_floor(self, pos: np.ndarray, margin: float) -> bool:
+        """Whether a floor point (world xy) is inside the room and ``margin`` clear of its furniture."""
+        room_xy, yaw = self._room_pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = pos[0] - room_xy[0], pos[1] - room_xy[1]
+        x, y = c * dx + s * dy, -s * dx + c * dy           # room frame
+        lay = self.layout
+        if not (lay.x_min + margin < x < lay.x_max - margin and lay.y_min + margin < y < lay.y_max - margin):
+            return False
+        bx, by, bc, bs, hx, hy = self._floor_boxes.T
+        ex, ey = x - bx, y - by
+        return not np.any((np.abs(bc * ex + bs * ey) < hx + margin) & (np.abs(-bs * ex + bc * ey) < hy + margin))
+
+    def _apply_outside(self, p: dict) -> None:
+        """Night, overcast or sun outside the south windows, and how far each blind is down."""
+        m = self.model
+        n_win = len(self.layout.windows)
+        # per window (a single value for all of them is fine, as are lists that are too short)
+        blinds = np.clip(np.resize(np.asarray(p["blinds"], float), n_win), 0.0, 1.0)
+        for j, slats in enumerate(self._slats):
+            n_down = int(round(blinds[j] * N_SLATS))
+            for k, g in enumerate(slats):          # slat 0 is the top one
+                m.geom_rgba[g, 3] = 1.0 if k < n_down else 0.0
+                m.geom_castshadow[g] = k < n_down
+        outside, glow = p["outside"], p["sky_glow"]
+        if outside == "night":
+            sky, emission, slat_rgb = (0.05, 0.06, 0.09), 0.0, (0.34, 0.37, 0.42)
+        elif outside == "overcast":
+            sky, emission, slat_rgb = (0.80, 0.84, 0.90), glow, (0.58, 0.60, 0.62)
+        else:
+            sky, emission, slat_rgb = (0.84, 0.88, 0.96), min(1.0, glow + 0.2), (0.74, 0.74, 0.72)
+        for slats in self._slats:
+            for g in slats:
+                m.geom_rgba[g, :3] = slat_rgb
+        for g in self._windows:
+            m.geom_rgba[g, :3] = sky
+        m.mat_emission[self._window_mat] = emission
+        # curtains: from where they hang when open to their share of the window band when drawn
+        lay = self.layout
+        curtains = np.clip(np.resize(np.asarray(p.get("curtains", 0.0), float), len(lay.curtains)), 0.0, 1.0)
+        for g, c, (a, b), drawn in zip(self._curtains, lay.curtains, lay.curtain_spans(), curtains, strict=True):
+            lo = c.y - c.half_width + (a - (c.y - c.half_width)) * drawn
+            hi = c.y + c.half_width + (b - (c.y + c.half_width)) * drawn
+            m.geom_size[g, 1] = (hi - lo) / 2
+            m.geom_pos[g, 1] = (hi + lo) / 2
+
+        open_share = float(1.0 - blinds.mean()) if n_win else 0.0
+        sun_on = outside == "sun" and open_share > 0
+        m.light_active[self._sun] = sun_on
+        m.light_castshadow[self._sun] = sun_on      # the shadow pass only costs time with the sun on
+        if sun_on:
+            az, el = math.radians(p["sun_azimuth_deg"]), math.radians(p["sun_elevation_deg"])
+            to_sun = np.array([math.cos(el) * math.cos(az), -math.cos(el) * math.sin(az), math.sin(el)])  # room frame
+            m.light_dir[self._sun] = -to_sun
+            m.light_pos[self._sun] = 15.0 * to_sun
+            low = float(np.clip(1.0 - p["sun_elevation_deg"] / 30.0, 0.0, 1.0))   # low sun is warmer
+            m.light_diffuse[self._sun] = p["sun_strength"] * np.array([1.0, 0.93 - 0.13 * low, 0.84 - 0.28 * low])
+        day_on = outside != "night" and open_share > 0
+        m.light_active[self._daylight] = day_on
+        if day_on:
+            m.light_diffuse[self._daylight] = 0.25 * open_share * glow * np.array([0.92, 0.97, 1.0])
 
     # ------------------------------------------------------------------
     # State & observation helpers
@@ -506,8 +758,18 @@ class JetBotSumoEnv(gym.Env):
         return False
 
     def _render_pinhole(self, prefix: str) -> np.ndarray:
-        self._cam_renderer.update_scene(self.data, camera=f"{prefix}_cam", scene_option=self._scene_option)
-        return self._cam_renderer.render()
+        # our ram is visible to our own camera only in some episodes (see Realism.own_ram_visible);
+        # it stays in the physics, the opponent's camera and the broadcast view
+        hide = prefix == "bot_a" and not self.episode_params.get("own_ram_visible", True) and len(self._own_ram) > 0
+        if hide:
+            alpha = self.model.geom_rgba[self._own_ram, 3].copy()
+            self.model.geom_rgba[self._own_ram, 3] = 0.0
+        try:
+            self._cam_renderer.update_scene(self.data, camera=f"{prefix}_cam", scene_option=self._scene_option)
+            return self._cam_renderer.render()
+        finally:
+            if hide:
+                self.model.geom_rgba[self._own_ram, 3] = alpha
 
     def _observe(self, prefix: str) -> np.ndarray:
         raw = self._render_pinhole(prefix)
@@ -606,7 +868,9 @@ class JetBotSumoEnv(gym.Env):
         for _ in range(5):
             mujoco.mj_step(self.model, self.data)
 
-        self._opponent.reset(self.np_random)
+        stationary = self.stationary_prob > 0 and rng.random() < self.stationary_prob
+        self._episode_opponent = self._stationary if stationary else self._opponent
+        self._episode_opponent.reset(self.np_random)
 
         state_a = self._get_bot_state(self._bot_a_body_id)
         state_b = self._get_bot_state(self._bot_b_body_id)
@@ -615,7 +879,7 @@ class JetBotSumoEnv(gym.Env):
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
-        self._last_obs_b = self._observe("bot_b") if self._opponent.uses_camera else None
+        self._last_obs_b = self._observe("bot_b") if self._episode_opponent.uses_camera else None
 
         info = {
             "ego_pos": state_a.pos.copy(),
@@ -623,6 +887,7 @@ class JetBotSumoEnv(gym.Env):
             "distance": self._prev_dist,
             "outcome": "ongoing",
             "opponent_type": p["opponent_type"],
+            "opponent_stationary": self._opponent_is_stationary(),
         }
         return obs_a, info
 
@@ -631,10 +896,10 @@ class JetBotSumoEnv(gym.Env):
         state_b_pre = self._get_bot_state(self._bot_b_body_id)
 
         opp_obs = self._last_obs_b
-        if self._opponent.uses_camera and opp_obs is None:
+        if self._episode_opponent.uses_camera and opp_obs is None:
             opp_obs = self._observe("bot_b")
 
-        action_b = self._opponent.act(
+        action_b = self._episode_opponent.act(
             obs=opp_obs,
             own_state=state_b_pre,
             target_state=state_a_pre,
@@ -735,7 +1000,7 @@ class JetBotSumoEnv(gym.Env):
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
-        self._last_obs_b = self._observe("bot_b") if self._opponent.uses_camera else None
+        self._last_obs_b = self._observe("bot_b") if self._episode_opponent.uses_camera else None
 
         info = {
             "ego_pos": state_a.pos.copy(),
@@ -751,6 +1016,7 @@ class JetBotSumoEnv(gym.Env):
             "action_a": act_a,
             "action_b": act_b,
             "opponent_type": self.episode_params.get("opponent_type"),
+            "opponent_stationary": self._opponent_is_stationary(),
         }
 
         if self.render_mode == "human":

@@ -28,3 +28,4 @@ packages = ["sumosim"]
 [project.scripts]
 sumosim-train = "sumosim.train:main"
 sumosim-eval = "sumosim.evaluate:main"
+sumosim-room = "sumosim.room:main"
