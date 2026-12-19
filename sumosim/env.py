@@ -38,6 +38,7 @@ from sumosim.opponents import (
     RandomOpponent,
     ScriptedSumoOpponent,
     StationaryOpponent,
+    VisionSumoTeacher,
     load_policy,
     make_mixed_opponent,
 )
@@ -185,7 +186,7 @@ class JetBotSumoEnv(gym.Env):
         opponent_mode: str = "scripted",
         opponent_strength: float = 0.85,
         opponent_controller: OpponentController | None = None,
-        dense_reward: bool = True,
+        dense_reward: bool = False,
         randomize: bool = True,
         realism: Realism | None = None,
         out_rule: str = "wheel",
@@ -271,6 +272,8 @@ class JetBotSumoEnv(gym.Env):
         self.stationary_prob = float(stationary_prob)
         self._stationary = StationaryOpponent()
         self._episode_opponent: OpponentController = self._opponent
+        self._teacher = VisionSumoTeacher()
+        self._last_in_contact = False
 
         self.episode_params: dict[str, Any] = {}
         self._step_count = 0
@@ -836,17 +839,21 @@ class JetBotSumoEnv(gym.Env):
         self._apply_scene(p, rng if self.randomize else np.random.default_rng(1234))
         self._step_count = 0
 
-        # start: roughly facing each other somewhere in the arena, sometimes in any direction
-        base_angle = float(rng.uniform(0.0, 2.0 * np.pi))
-        r_a = float(rng.uniform(0.20, 0.48))
-        r_b = float(rng.uniform(0.20, 0.48))
-        lat_a = float(rng.uniform(-0.10, 0.10))
-        lat_b = float(rng.uniform(-0.10, 0.10))
-        cos_b, sin_b = np.cos(base_angle), np.sin(base_angle)
-        ax = -r_a * cos_b - lat_a * sin_b
-        ay = -r_a * sin_b + lat_a * cos_b
-        bx = r_b * cos_b - lat_b * sin_b
-        by = r_b * sin_b + lat_b * cos_b
+        # start: varied radii across the whole arena (including near the center) so blind circling
+        # at a fixed radius cannot reliably sweep up the opponent
+        for _ in range(30):
+            base_angle = float(rng.uniform(0.0, 2.0 * np.pi))
+            r_a = float(rng.uniform(0.15, 0.52))
+            r_b = float(rng.uniform(0.0, 0.52))
+            lat_a = float(rng.uniform(-0.14, 0.14))
+            lat_b = float(rng.uniform(-0.14, 0.14))
+            cos_b, sin_b = np.cos(base_angle), np.sin(base_angle)
+            ax = -r_a * cos_b - lat_a * sin_b
+            ay = -r_a * sin_b + lat_a * cos_b
+            bx = r_b * cos_b - lat_b * sin_b
+            by = r_b * sin_b + lat_b * cos_b
+            if math.hypot(ax, ay) <= 0.58 and math.hypot(bx, by) <= 0.58 and math.hypot(bx - ax, by - ay) >= 0.30:
+                break
         yaws = []
         for (sx, sy), (tx, ty) in (((ax, ay), (bx, by)), ((bx, by), (ax, ay))):
             if rng.random() < self.random_heading_prob:
@@ -872,6 +879,8 @@ class JetBotSumoEnv(gym.Env):
         stationary = self.stationary_prob > 0 and rng.random() < self.stationary_prob
         self._episode_opponent = self._stationary if stationary else self._opponent
         self._episode_opponent.reset(self.np_random)
+        self._teacher.reset()
+        self._last_in_contact = False
 
         state_a = self._get_bot_state(self._bot_a_body_id)
         state_b = self._get_bot_state(self._bot_b_body_id)
@@ -892,6 +901,18 @@ class JetBotSumoEnv(gym.Env):
             "opponent_stationary": self._opponent_is_stationary(),
         }
         return obs_a, info
+
+    def expert_action(self) -> np.ndarray:
+        """Vision-consistent teacher action for ``bot_a`` at the current simulation state."""
+        state_a = self._get_bot_state(self._bot_a_body_id)
+        state_b = self._get_bot_state(self._bot_b_body_id)
+        return self._teacher.act(
+            own_state=state_a,
+            target_state=state_b,
+            ring_radius=self.ring_radius,
+            own_edge_r=self.out_radius("bot_a"),
+            in_contact=self._last_in_contact,
+        )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         state_a_pre = self._get_bot_state(self._bot_a_body_id)
@@ -939,6 +960,7 @@ class JetBotSumoEnv(gym.Env):
                 in_contact = True
 
         self._step_count += 1
+        self._last_in_contact = in_contact
 
         state_a = self._get_bot_state(self._bot_a_body_id)
         state_b = self._get_bot_state(self._bot_b_body_id)
@@ -952,18 +974,25 @@ class JetBotSumoEnv(gym.Env):
         reward = 0.0
         outcome = "ongoing"
         if opp_out and not ego_out:
-            speed_bonus = 3.0 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
-            reward += 15.0 + speed_bonus
+            if self.dense_reward:
+                speed_bonus = 3.0 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
+                reward += 15.0 + speed_bonus
+            else:
+                speed_bonus = 0.3 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
+                reward += 1.0 + speed_bonus
             outcome = "win"
         elif ego_out and not opp_out:
-            reward -= 10.0
+            reward -= 10.0 if self.dense_reward else 1.0
             outcome = "loss"
         elif ego_out and opp_out:
             outcome = "draw"
         elif truncated:
-            ego_r_end = float(np.linalg.norm(state_a.pos[:2]))
-            opp_r_end = float(np.linalg.norm(state_b.pos[:2]))
-            reward += -5.0 + float(np.clip((opp_r_end - ego_r_end) * 2.5, -1.0, 1.0))
+            if self.dense_reward:
+                ego_r_end = float(np.linalg.norm(state_a.pos[:2]))
+                opp_r_end = float(np.linalg.norm(state_b.pos[:2]))
+                reward += -5.0 + float(np.clip((opp_r_end - ego_r_end) * 2.5, -1.0, 1.0))
+            else:
+                reward -= 0.4
             outcome = "timeout"
 
         curr_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))

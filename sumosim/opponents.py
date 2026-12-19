@@ -241,6 +241,118 @@ def make_mixed_opponent(strength: float = 0.85) -> MixedOpponent:
     return MixedOpponent(strength)
 
 
+class VisionSumoTeacher:
+    """Vision-consistent privileged teacher for DAgger warm-starting a camera-only LSTM policy.
+
+    Unlike ``ScriptedSumoOpponent`` (which turns along the shortest path even when the opponent is
+    directly behind it — an unobservable choice that averages to zero in imitation learning), this
+    teacher only tracks the opponent once it enters the camera FOV (or was seen within the LSTM's
+    short memory horizon). When unseen, it performs a deterministic CCW search pivot at moderate
+    speed so the camera captures sharp frames. Edge recovery uses predictive braking for motor
+    latency while still finishing active outward pushes.
+    """
+
+    def __init__(
+        self,
+        fov_half_deg: float = 58.0,
+        memory_steps: int = 25,
+        search_speed: float = 0.28,
+        gain: float = 0.55,
+        max_turn: float = 0.55,
+        safe_margin: float = 0.10,
+    ) -> None:
+        self.fov_half_rad = float(np.deg2rad(fov_half_deg))
+        self.memory_steps = int(memory_steps)
+        self.search_speed = float(search_speed)
+        self.gain = float(gain)
+        self.max_turn = float(max_turn)
+        self.safe_margin = float(safe_margin)
+        self._seen_ago = 999
+        self._last_side = 1.0
+        self._escape_steps = 0
+        self._escape_turn = 1.0
+
+    def reset(self) -> None:
+        self._seen_ago = 999
+        self._last_side = 1.0
+        self._escape_steps = 0
+        self._escape_turn = 1.0
+
+    @staticmethod
+    def _wrap(angle: float) -> float:
+        return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
+
+    def act(
+        self,
+        own_state: BotState,
+        target_state: BotState,
+        ring_radius: float,
+        own_edge_r: float | None = None,
+        in_contact: bool = False,
+    ) -> np.ndarray:
+        ego_pos = own_state.pos[:2]
+        opp_pos = target_state.pos[:2]
+        ego_r = float(np.linalg.norm(ego_pos))
+        opp_r = float(np.linalg.norm(opp_pos))
+        edge_r = float(own_edge_r) if own_edge_r is not None else ego_r + 0.06
+
+        delta = opp_pos - ego_pos
+        to_opp = float(np.arctan2(delta[1], delta[0]))
+        yaw_err = self._wrap(to_opp - own_state.yaw)
+
+        in_fov = abs(yaw_err) <= self.fov_half_rad
+        if in_fov or in_contact:
+            self._seen_ago = 0
+            if abs(yaw_err) > 0.05:
+                self._last_side = 1.0 if yaw_err >= 0.0 else -1.0
+        else:
+            self._seen_ago += 1
+
+        # Outward radial velocity for latency-aware edge braking (~100 ms lookahead)
+        radial = ego_pos / max(ego_r, 1e-6)
+        v_out = float(np.dot(own_state.vel[:2], radial)) if ego_r > 1e-4 else 0.0
+        pred_edge = edge_r + max(0.0, v_out) * 0.10
+        finishing_push = in_contact and abs(yaw_err) < 0.45 and opp_r > ego_r
+
+        # Edge safety: keep margin normally, allow closer finish while pushing opponent out
+        safe_limit = ring_radius - (0.035 if finishing_push else self.safe_margin)
+        if pred_edge > safe_limit:
+            angle_to_center = float(np.arctan2(-ego_pos[1], -ego_pos[0]))
+            err_center = self._wrap(angle_to_center - own_state.yaw)
+            if abs(err_center) > np.pi * 0.50:
+                self._escape_steps = 4
+                self._escape_turn = 1.0 if err_center >= 0.0 else -1.0
+            else:
+                turn = float(np.clip(self.gain * err_center, -self.max_turn, self.max_turn))
+                return np.clip(np.array([0.75 - turn, 0.75 + turn], dtype=np.float32), -1.0, 1.0)
+
+        if self._escape_steps > 0:
+            self._escape_steps -= 1
+            left = -0.85 - 0.25 * self._escape_turn
+            right = -0.85 + 0.25 * self._escape_turn
+            return np.clip(np.array([left, right], dtype=np.float32), -1.0, 1.0)
+
+        # Unseen opponent: consistent CCW search pivot (unambiguous for a camera-only student)
+        if self._seen_ago > self.memory_steps:
+            s = self.search_speed
+            return np.array([-s, s], dtype=np.float32)
+
+        # Recently seen but temporarily out of FOV: pivot back toward the last-seen side
+        if not in_fov and not in_contact:
+            s = 0.35 * self._last_side
+            return np.array([-s, s], dtype=np.float32)
+
+        # Opponent visible (or in contact): critically damped aim for ~80 ms motor latency
+        turn = float(np.clip(self.gain * yaw_err, -self.max_turn, self.max_turn))
+        if abs(yaw_err) < 0.30:
+            forward = 1.0
+        elif abs(yaw_err) < 0.70:
+            forward = 0.60
+        else:
+            forward = 0.05
+        return np.clip(np.array([forward - turn, forward + turn], dtype=np.float32), -1.0, 1.0)
+
+
 def load_policy(path: str | Any, device: str = "cpu") -> Any:
     """Load a PPO or RecurrentPPO (LSTM) checkpoint, whichever the file holds."""
     import zipfile

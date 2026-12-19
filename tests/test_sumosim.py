@@ -343,6 +343,59 @@ def test_lstm_smoke_train_and_recurrent_self_play(tmp_path: Path) -> None:
         eval_env.close()
 
 
+def test_minimalist_reward_and_dagger_warmstart(tmp_path: Path) -> None:
+    from sumosim.dagger import dagger_warmstart
+
+    # Default reward is purely terminal: 0 on ongoing steps, +1.0..+1.3 on win, -1.0 on loss, -0.4 on timeout
+    env = JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="stationary", randomize=False, max_steps=15)
+    try:
+        env.reset(seed=0, options={"start": FACE_OFF})
+        _, r0, term, trunc, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
+        assert not term and not trunc and r0 == 0.0
+        for _ in range(14):
+            _, r_end, term, trunc, info = env.step(np.array([0.0, 0.0], dtype=np.float32))
+        assert trunc and info["outcome"] == "timeout" and r_end == pytest.approx(-0.4)
+
+        env.reset(seed=0, options={"start": FACE_OFF})
+        a = env.expert_action()
+        assert a.shape == (2,) and a[0] > 0.8 and a[1] > 0.8
+    finally:
+        env.close()
+
+    # DAgger warm-start + critic warmup runs cleanly on CnnLstmPolicy and saves a reloadable model
+    from stable_baselines3.common.vec_env import VecNormalize
+
+    vec_env = VecTransposeImage(DummyVecEnv([lambda: JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="stationary", max_steps=20)]))
+    vec_env = VecNormalize(vec_env, norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
+    model = RecurrentPPO(
+        "CnnLstmPolicy",
+        vec_env,
+        n_steps=16,
+        batch_size=16,
+        n_epochs=1,
+        policy_kwargs=dict(features_extractor_kwargs=dict(features_dim=32), lstm_hidden_size=16,
+                           net_arch=dict(pi=[16], vf=[16]), log_std_init=-0.7),
+        device="cpu",
+        verbose=0,
+    )
+    ckpt = tmp_path / "dagger_test.zip"
+    stats = dagger_warmstart(
+        model=model,
+        vec_env=vec_env,
+        total_steps=48,
+        n_iters=2,
+        epochs_per_iter=1,
+        critic_epochs=1,
+        batch_seqs=2,
+        seq_len=16,
+        save_path=ckpt,
+        verbose=0,
+    )
+    assert np.isfinite(stats["bc_mse"]) and ckpt.exists()
+    model.learn(total_timesteps=32)
+    vec_env.close()
+
+
 def test_recordings_are_found_by_name(tmp_path, monkeypatch) -> None:
     from sumosim.calibrate import ARENA_RUNS, resolve_recordings
 

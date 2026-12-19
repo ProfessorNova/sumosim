@@ -35,6 +35,7 @@ from stable_baselines3.common.vec_env import (
 )
 
 import sumosim  # noqa: F401 - registers JetBotSumo-v0
+from sumosim.dagger import dagger_warmstart
 from sumosim.env import JetBotSumoEnv
 from sumosim.scene import DEFAULT_RAMP_STL_PATH, DEFAULT_STL_PATH
 
@@ -472,7 +473,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel",
                         help="When a bot is out: a drive wheel beyond the line (default), its centre, or all contacts")
     parser.add_argument("--no-randomize", action="store_true", help="Disable domain randomisation (nominal robot and scene)")
-    parser.add_argument("--sparse-reward", action="store_true", help="Disable dense shaping rewards")
+    parser.add_argument("--sparse-reward", action="store_true",
+                        help="Minimalist terminal reward only (now the default; kept for compatibility)")
+    parser.add_argument("--dense-reward", action="store_true",
+                        help="Enable dense per-step shaping rewards instead of minimalist terminal reward")
+    parser.add_argument("--dagger-steps", type=int, default=0,
+                        help="Pretrain policy with N timesteps of DAgger from VisionSumoTeacher before RL (0 = off)")
+    parser.add_argument("--dagger-iters", type=int, default=4, help="Number of DAgger collection/training iterations")
+    parser.add_argument("--dagger-epochs", type=int, default=6, help="Actor BC epochs per DAgger iteration")
+    parser.add_argument("--dagger-lr", type=float, default=3e-4, help="Learning rate for DAgger actor BC")
     parser.add_argument("--n-steps", type=int, default=128, help="Rollout steps per env")
     parser.add_argument("--batch-size", type=int, default=512, help="Minibatch size")
     parser.add_argument("--n-epochs", type=int, default=6, help="Optimization epochs per update")
@@ -516,8 +525,9 @@ def main() -> None:
     )
 
     ramp_path = None if args.no_ramp else args.ramp_stl_path
+    use_dense = bool(args.dense_reward and not args.sparse_reward)
     print(f"Building {args.n_envs}x JetBotSumoEnv ({args.img_size}x{args.img_size} RGB, n_stack={args.n_stack}, "
-          f"algo={args.algo}, randomize={not args.no_randomize}, ramp={ramp_path is not None})...")
+          f"algo={args.algo}, randomize={not args.no_randomize}, ramp={ramp_path is not None}, dense={use_dense})...")
     vec_env = build_vec_env(
         n_envs=args.n_envs,
         seed=args.seed,
@@ -529,7 +539,7 @@ def main() -> None:
         opponent_strength=args.opponent_strength,
         max_steps=args.max_steps,
         max_yaw_jitter_deg=args.max_yaw_jitter,
-        dense_reward=not args.sparse_reward,
+        dense_reward=use_dense,
         randomize=not args.no_randomize,
         out_rule=args.out_rule,
         norm_reward=not args.no_norm_reward,
@@ -585,6 +595,21 @@ def main() -> None:
         )
 
     print(f"{algo_cls.__name__} initialized on device={model.device} (torch {torch.__version__})")
+
+    if args.dagger_steps > 0 and not args.resume:
+        dagger_warmstart(
+            model=model,
+            vec_env=vec_env,
+            total_steps=args.dagger_steps,
+            n_iters=args.dagger_iters,
+            epochs_per_iter=args.dagger_epochs,
+            lr=args.dagger_lr,
+            seed=args.seed,
+            save_path=save_dir / f"jetbot_sumo_{args.algo}_dagger.zip",
+            verbose=1,
+        )
+        vec_env.env_method("set_stationary_prob", 0.0)
+        vec_env.env_method("set_opponent_mode", initial_opp_mode, args.opponent_strength)
 
     callbacks: list[BaseCallback] = [
         SumoMetricsCallback(window_size=100),
