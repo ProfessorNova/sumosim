@@ -276,6 +276,7 @@ class JetBotSumoEnv(gym.Env):
         self._step_count = 0
         self._prev_dist = 0.0
         self._prev_opp_r = 0.0
+        self._prev_opp_pos = np.zeros(2, dtype=np.float64)
         self._last_obs_a: np.ndarray | None = None
         self._last_obs_b: np.ndarray | None = None
         self._queues: dict[str, deque] = {"bot_a": deque(), "bot_b": deque()}
@@ -876,6 +877,7 @@ class JetBotSumoEnv(gym.Env):
         state_b = self._get_bot_state(self._bot_b_body_id)
         self._prev_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
         self._prev_opp_r = float(np.linalg.norm(state_b.pos[:2]))
+        self._prev_opp_pos = state_b.pos[:2].copy()
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
@@ -977,23 +979,28 @@ class JetBotSumoEnv(gym.Env):
             forward_cmd = 0.5 * float(act_a[0] + act_a[1])
             d_dist = self._prev_dist - curr_dist
             d_opp_r = curr_opp_r - self._prev_opp_r
+            push_along_heading = float(np.dot(state_b.pos[:2] - self._prev_opp_pos, heading_vec))
             moving_opp_out = d_opp_r > 5e-4  # > 1 cm/s outward
+            moving_opp = moving_opp_out or (push_along_heading > 1e-3)  # also counts pushing across center
             ramming = in_contact and cos_align > 0.30 and forward_cmd > 0.25
 
             # 1. facing the opponent (smaller than the time penalty, so staring is net-negative)
             reward += 0.008 * max(0.0, cos_align)
-            # 2. driving forward while aligned (only while approaching or pushing outward,
+            # 2. driving forward while aligned (only while approaching or moving the opponent,
             #    so stalling nose-to-nose against an opponent cannot be farmed)
-            if cos_align > 0.35 and forward_cmd > 0.10 and (not in_contact or moving_opp_out):
-                reward += 0.012 * cos_align * forward_cmd
+            if cos_align > 0.30 and forward_cmd > 0.05 and (not in_contact or moving_opp):
+                reward += 0.014 * cos_align * forward_cmd
             # 3. approach (potential-based, symmetric clip prevents oscillation farming)
-            reward += float(np.clip(2.5 * d_dist, -0.20, 0.20))
+            reward += float(np.clip(2.0 * d_dist, -0.15, 0.15))
             # 4. opponent pushed towards the line (potential-based, symmetric clip)
-            reward += float(np.clip(8.0 * d_opp_r, -0.60, 0.60))
-            # 5. ramming contact: real bonus only when pushing the opponent outward; tiny signal
+            reward += float(np.clip(5.0 * d_opp_r, -0.35, 0.35))
+            # 5. ramming contact: real bonus only when actually moving the opponent; tiny signal
             #    during deadlocked contact so stalemate stays strictly net-negative per step
             if ramming:
-                reward += 0.02 if moving_opp_out else 0.004
+                if moving_opp:
+                    reward += 0.025 + float(np.clip(1.5 * max(0.0, push_along_heading), 0.0, 0.10))
+                else:
+                    reward += 0.004
             # 6. own wheels close to the line (suppressed while finishing an outward push)
             margin = self.ring_radius - 0.12
             if ego_edge > margin and not (ramming and moving_opp_out and curr_opp_r > curr_ego_r):
@@ -1003,6 +1010,7 @@ class JetBotSumoEnv(gym.Env):
 
         self._prev_dist = curr_dist
         self._prev_opp_r = curr_opp_r
+        self._prev_opp_pos = state_b.pos[:2].copy()
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a

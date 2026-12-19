@@ -30,6 +30,7 @@ from stable_baselines3.common.vec_env import (
     SubprocVecEnv,
     VecEnv,
     VecFrameStack,
+    VecNormalize,
     VecTransposeImage,
 )
 
@@ -101,6 +102,7 @@ def build_vec_env(
     dense_reward: bool,
     randomize: bool = True,
     out_rule: str = "wheel",
+    norm_reward: bool = True,
 ) -> VecEnv:
     """Create vectorized, (optionally) frame-stacked, channel-first image VecEnv."""
     env_fns = [
@@ -131,6 +133,10 @@ def build_vec_env(
         vec_env = VecFrameStack(vec_env, n_stack=n_stack)
 
     vec_env = VecTransposeImage(vec_env)
+    if norm_reward:
+        # Normalise only returns (not RGB pixels) so value_loss stays O(1) across curriculum stages
+        # and clip_grad_norm_ does not starve the actor/CNN; inference needs no VecNormalize wrapper.
+        vec_env = VecNormalize(vec_env, norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
     return vec_env
 
 
@@ -469,13 +475,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sparse-reward", action="store_true", help="Disable dense shaping rewards")
     parser.add_argument("--n-steps", type=int, default=128, help="Rollout steps per env")
     parser.add_argument("--batch-size", type=int, default=512, help="Minibatch size")
-    parser.add_argument("--n-epochs", type=int, default=4, help="Optimization epochs per update")
-    parser.add_argument("--lr", type=float, default=1.5e-4, help="Initial learning rate")
-    parser.add_argument("--lr-end", type=float, default=2e-5,
+    parser.add_argument("--n-epochs", type=int, default=6, help="Optimization epochs per update")
+    parser.add_argument("--lr", type=float, default=2.5e-4, help="Initial learning rate")
+    parser.add_argument("--lr-end", type=float, default=4e-5,
                         help="Final learning rate for linear decay (equal to --lr for constant)")
-    parser.add_argument("--target-kl", type=float, default=0.03,
+    parser.add_argument("--target-kl", type=float, default=0.025,
                         help="Early-stop PPO epoch when approx_kl exceeds 1.5x this value (0 = off)")
-    parser.add_argument("--ent-coef", type=float, default=0.01, help="Entropy bonus coefficient")
+    parser.add_argument("--ent-coef", type=float, default=0.003, help="Entropy bonus coefficient")
+    parser.add_argument("--vf-coef", type=float, default=0.25, help="Value function loss coefficient")
+    parser.add_argument("--log-std-init", type=float, default=-0.3,
+                        help="Initial log std for Gaussian actions (-0.3 -> std ~0.74)")
+    parser.add_argument("--no-norm-reward", action="store_true",
+                        help="Disable VecNormalize reward scaling during training")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", type=str, default="auto", help="PyTorch device ('auto', 'cpu', 'cuda')")
     parser.add_argument("--save-dir", type=str, default="runs/sumo_lstm", help="Output directory for checkpoints & logs")
@@ -521,6 +532,7 @@ def main() -> None:
         dense_reward=not args.sparse_reward,
         randomize=not args.no_randomize,
         out_rule=args.out_rule,
+        norm_reward=not args.no_norm_reward,
     )
 
     algo_cls = RecurrentPPO if args.algo == "lstm" else PPO
@@ -532,12 +544,14 @@ def main() -> None:
             n_lstm_layers=1,
             enable_critic_lstm=True,
             net_arch=dict(pi=[128], vf=[128]),
+            log_std_init=args.log_std_init,
         )
     else:
         policy = "CnnPolicy"
         policy_kwargs = dict(
             features_extractor_kwargs=dict(features_dim=256),
             net_arch=dict(pi=[128, 128], vf=[128, 128]),
+            log_std_init=args.log_std_init,
         )
 
     if args.resume:
@@ -560,7 +574,7 @@ def main() -> None:
             gae_lambda=0.95,
             clip_range=0.2,
             ent_coef=args.ent_coef,
-            vf_coef=0.5,
+            vf_coef=args.vf_coef,
             max_grad_norm=0.5,
             target_kl=target_kl,
             policy_kwargs=policy_kwargs,
