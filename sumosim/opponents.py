@@ -4,19 +4,24 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import io
+from pathlib import Path
 from typing import Any, Protocol
+import zipfile
 
 import numpy as np
+from PIL import Image
 
 
 @dataclass
 class BotState:
     """Kinematic state snapshot of a JetBot in the arena."""
 
-    pos: np.ndarray  # (3,) xyz position in meters
-    yaw: float       # heading angle in radians (+X = 0)
-    vel: np.ndarray  # (3,) linear velocity in m/s
-    up_z: float      # z-component of body +Z axis (1.0 = upright)
+    pos: np.ndarray       # (3,) xyz position in meters
+    yaw: float            # heading angle in radians (+X = 0)
+    vel: np.ndarray       # (3,) linear velocity in m/s
+    up_z: float           # z-component of body +Z axis (1.0 = upright)
+    ang_vel: float = 0.0  # yaw angular velocity around +Z in rad/s
 
 
 class OpponentController(Protocol):
@@ -241,166 +246,80 @@ def make_mixed_opponent(strength: float = 0.85) -> MixedOpponent:
     return MixedOpponent(strength)
 
 
-class VisionSumoTeacher:
-    """Vision-consistent privileged teacher for DAgger warm-starting a camera-only LSTM policy.
+class PpoBaselineOpponent:
+    """Standalone pure-PyTorch runner for a saved SB3 RecurrentPPO (CnnLstmPolicy) checkpoint.
 
-    Unlike ``ScriptedSumoOpponent`` (which turns along the shortest path even when the opponent is
-    directly behind it — an unobservable choice that averages to zero in imitation learning), this
-    teacher only tracks the opponent once it enters the camera FOV (or was seen within the LSTM's
-    short memory horizon). When unseen, it performs a deterministic CCW search pivot at moderate
-    speed so the camera captures sharp frames. Edge recovery uses predictive braking for motor
-    latency while still finishing active outward pushes.
-    """
-
-    def __init__(
-        self,
-        fov_half_deg: float = 58.0,
-        memory_steps: int = 25,
-        search_speed: float = 0.28,
-        gain: float = 0.55,
-        max_turn: float = 0.55,
-        safe_margin: float = 0.10,
-    ) -> None:
-        self.fov_half_rad = float(np.deg2rad(fov_half_deg))
-        self.memory_steps = int(memory_steps)
-        self.search_speed = float(search_speed)
-        self.gain = float(gain)
-        self.max_turn = float(max_turn)
-        self.safe_margin = float(safe_margin)
-        self._seen_ago = 999
-        self._last_side = 1.0
-        self._escape_steps = 0
-        self._escape_turn = 1.0
-
-    def reset(self) -> None:
-        self._seen_ago = 999
-        self._last_side = 1.0
-        self._escape_steps = 0
-        self._escape_turn = 1.0
-
-    @staticmethod
-    def _wrap(angle: float) -> float:
-        return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
-
-    def act(
-        self,
-        own_state: BotState,
-        target_state: BotState,
-        ring_radius: float,
-        own_edge_r: float | None = None,
-        in_contact: bool = False,
-    ) -> np.ndarray:
-        ego_pos = own_state.pos[:2]
-        opp_pos = target_state.pos[:2]
-        ego_r = float(np.linalg.norm(ego_pos))
-        opp_r = float(np.linalg.norm(opp_pos))
-        edge_r = float(own_edge_r) if own_edge_r is not None else ego_r + 0.06
-
-        delta = opp_pos - ego_pos
-        to_opp = float(np.arctan2(delta[1], delta[0]))
-        yaw_err = self._wrap(to_opp - own_state.yaw)
-
-        in_fov = abs(yaw_err) <= self.fov_half_rad
-        if in_fov or in_contact:
-            self._seen_ago = 0
-            if abs(yaw_err) > 0.05:
-                self._last_side = 1.0 if yaw_err >= 0.0 else -1.0
-        else:
-            self._seen_ago += 1
-
-        # Outward radial velocity for latency-aware edge braking (~100 ms lookahead)
-        radial = ego_pos / max(ego_r, 1e-6)
-        v_out = float(np.dot(own_state.vel[:2], radial)) if ego_r > 1e-4 else 0.0
-        pred_edge = edge_r + max(0.0, v_out) * 0.10
-        finishing_push = in_contact and abs(yaw_err) < 0.45 and opp_r > ego_r
-
-        # Edge safety: keep margin normally, allow closer finish while pushing opponent out
-        safe_limit = ring_radius - (0.035 if finishing_push else self.safe_margin)
-        if pred_edge > safe_limit:
-            angle_to_center = float(np.arctan2(-ego_pos[1], -ego_pos[0]))
-            err_center = self._wrap(angle_to_center - own_state.yaw)
-            if abs(err_center) > np.pi * 0.50:
-                self._escape_steps = 4
-                self._escape_turn = 1.0 if err_center >= 0.0 else -1.0
-            else:
-                turn = float(np.clip(self.gain * err_center, -self.max_turn, self.max_turn))
-                return np.clip(np.array([0.75 - turn, 0.75 + turn], dtype=np.float32), -1.0, 1.0)
-
-        if self._escape_steps > 0:
-            self._escape_steps -= 1
-            left = -0.85 - 0.25 * self._escape_turn
-            right = -0.85 + 0.25 * self._escape_turn
-            return np.clip(np.array([left, right], dtype=np.float32), -1.0, 1.0)
-
-        # Unseen opponent: consistent CCW search pivot (unambiguous for a camera-only student)
-        if self._seen_ago > self.memory_steps:
-            s = self.search_speed
-            return np.array([-s, s], dtype=np.float32)
-
-        # Recently seen but temporarily out of FOV: pivot back toward the last-seen side
-        if not in_fov and not in_contact:
-            s = 0.35 * self._last_side
-            return np.array([-s, s], dtype=np.float32)
-
-        # Opponent visible (or in contact): critically damped aim for ~80 ms motor latency
-        turn = float(np.clip(self.gain * yaw_err, -self.max_turn, self.max_turn))
-        if abs(yaw_err) < 0.30:
-            forward = 1.0
-        elif abs(yaw_err) < 0.70:
-            forward = 0.60
-        else:
-            forward = 0.05
-        return np.clip(np.array([forward - turn, forward + turn], dtype=np.float32), -1.0, 1.0)
-
-
-def load_policy(path: str | Any, device: str = "cpu") -> Any:
-    """Load a PPO or RecurrentPPO (LSTM) checkpoint, whichever the file holds."""
-    import zipfile
-
-    with zipfile.ZipFile(str(path)) as z:
-        data = z.read("data").decode("utf-8", "replace")
-    if "sb3_contrib" in data or "Recurrent" in data:
-        from sb3_contrib import RecurrentPPO
-
-        return RecurrentPPO.load(str(path), device=device)
-    from stable_baselines3 import PPO
-
-    return PPO.load(str(path), device=device)
-
-
-class PolicyOpponent:
-    """Vision-based opponent driven by a trained SB3 PPO or RecurrentPPO model (for self-play).
-
-    Receives ONLY its own on-board camera RGB image and outputs motor duties.
-    Supports frame stacking matching ``VecFrameStack`` and the LSTM state of recurrent policies.
+    Loads ``policy.pth`` directly from the saved ``.zip`` archive with zero ``stable-baselines3``
+    or ``sb3-contrib`` runtime dependency so WSP policies (running at 128x96) can be benchmarked
+    head-to-head against the best archived PPO v4 baseline (trained at 84x84).
     """
 
     uses_camera: bool = True
 
     def __init__(
         self,
-        model: Any,
-        n_stack: int = 1,
-        deterministic: bool = False,
+        checkpoint_path: str | Path,
+        deterministic: bool = True,
+        device: str = "cpu",
+        input_size: tuple[int, int] = (84, 84),
     ) -> None:
-        self.model = model
-        self.n_stack = max(1, int(n_stack))
-        self.deterministic = deterministic
-        self._frames: deque[np.ndarray] = deque(maxlen=self.n_stack)
-        self._state: Any = None
-        self._episode_start = True
+        import torch
+        import torch.nn as nn
 
-    @property
-    def recurrent(self) -> bool:
-        return hasattr(getattr(self.model, "policy", None), "lstm_actor")
+        self._torch = torch
+        self.checkpoint_path = Path(checkpoint_path)
+        self.deterministic = bool(deterministic)
+        self.device = torch.device(device)
+        self.input_w, self.input_h = int(input_size[0]), int(input_size[1])
+        self._rng = np.random.default_rng()
+        self._state: tuple[Any, Any] | None = None
+
+        with zipfile.ZipFile(self.checkpoint_path) as zf:
+            sd = torch.load(io.BytesIO(zf.read("policy.pth")), map_location="cpu", weights_only=True)
+
+        cnn_prefix = "pi_features_extractor." if "pi_features_extractor.cnn.0.weight" in sd else "features_extractor."
+        flat_dim = int(sd[f"{cnn_prefix}linear.0.weight"].shape[1])
+        feat_dim = int(sd[f"{cnn_prefix}linear.0.weight"].shape[0])
+        lstm_hidden = int(sd["lstm_actor.weight_hh_l0"].shape[1])
+        pi_hidden = int(sd["mlp_extractor.policy_net.0.weight"].shape[0])
+        act_dim = int(sd["action_net.weight"].shape[0])
+
+        self.cnn = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=8, stride=4),
+            nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=4, stride=2),
+            nn.ReLU(),
+            nn.Conv2d(64, 64, kernel_size=3, stride=1),
+            nn.ReLU(),
+            nn.Flatten(),
+        )
+        self.linear = nn.Sequential(nn.Linear(flat_dim, feat_dim), nn.ReLU())
+        self.lstm = nn.LSTM(feat_dim, lstm_hidden, num_layers=1)
+        self.policy_net = nn.Sequential(nn.Linear(lstm_hidden, pi_hidden), nn.Tanh())
+        self.action_net = nn.Linear(pi_hidden, act_dim)
+
+        def _strip(prefix: str) -> dict[str, Any]:
+            return {k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)}
+
+        self.cnn.load_state_dict(_strip(f"{cnn_prefix}cnn."), strict=True)
+        self.linear.load_state_dict(_strip(f"{cnn_prefix}linear."), strict=True)
+        self.lstm.load_state_dict(_strip("lstm_actor."), strict=True)
+        self.policy_net.load_state_dict(_strip("mlp_extractor.policy_net."), strict=True)
+        self.action_net.load_state_dict(_strip("action_net."), strict=True)
+        self._action_std = np.exp(sd["log_std"].cpu().numpy()).astype(np.float32) if "log_std" in sd else np.zeros(act_dim, np.float32)
+
+        self._net = nn.ModuleDict({
+            "cnn": self.cnn,
+            "linear": self.linear,
+            "lstm": self.lstm,
+            "policy_net": self.policy_net,
+            "action_net": self.action_net,
+        }).to(self.device)
+        self._net.eval()
 
     def reset(self, rng: np.random.Generator) -> None:
-        self._frames.clear()
+        self._rng = rng
         self._state = None
-        self._episode_start = True
-
-    def set_model(self, model: Any) -> None:
-        self.model = model
 
     def act(
         self,
@@ -410,33 +329,31 @@ class PolicyOpponent:
         ring_radius: float,
     ) -> np.ndarray:
         if obs is None:
-            raise ValueError("PolicyOpponent requires the opponent camera observation.")
+            raise ValueError("PpoBaselineOpponent requires the camera observation.")
+        frame = obs
+        if frame.shape[0] != self.input_h or frame.shape[1] != self.input_w:
+            frame = np.array(
+                Image.fromarray(np.ascontiguousarray(frame)).resize((self.input_w, self.input_h), Image.Resampling.BOX),
+                dtype=np.uint8,
+                copy=True,
+            )
+        elif not frame.flags.writeable:
+            frame = frame.copy()
+        torch = self._torch
+        with torch.no_grad():
+            x = torch.from_numpy(frame).to(self.device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+            feat = self.linear(self.cnn(x)).unsqueeze(0)
+            out, self._state = self.lstm(feat, self._state)
+            mean = self.action_net(self.policy_net(out[0, 0])).cpu().numpy().astype(np.float32)
+        if not self.deterministic and np.any(self._action_std > 0):
+            mean = mean + self._rng.normal(0.0, self._action_std).astype(np.float32)
+        return np.clip(mean, -1.0, 1.0).astype(np.float32)
 
-        if self.n_stack > 1:
-            if not self._frames:
-                for _ in range(self.n_stack):
-                    self._frames.append(obs)
-            else:
-                self._frames.append(obs)
-            # Match SB3 VecFrameStack (channel-last concatenation along last axis)
-            stacked = np.concatenate(list(self._frames), axis=-1)
-        else:
-            stacked = obs
 
-        # SB3 CnnPolicy expects CHW when trained with VecTransposeImage,
-        # or handles HWC automatically inside predict() if observation_space is HWC.
-        # Check model observation space shape to transpose if needed.
-        obs_shape = getattr(self.model.observation_space, "shape", None)
-        model_input = stacked
-        if obs_shape is not None and len(obs_shape) == 3:
-            if obs_shape[0] == stacked.shape[2] and obs_shape[1] == stacked.shape[0]:
-                model_input = np.transpose(stacked, (2, 0, 1))
-
-        if self.recurrent:
-            action, self._state = self.model.predict(
-                model_input, state=self._state, episode_start=np.array([self._episode_start]),
-                deterministic=self.deterministic)
-            self._episode_start = False
-        else:
-            action, _ = self.model.predict(model_input, deterministic=self.deterministic)
-        return np.clip(np.asarray(action, dtype=np.float32).reshape(2), -1.0, 1.0)
+def load_ppo_baseline(
+    path: str | Path,
+    deterministic: bool = True,
+    device: str = "cpu",
+) -> PpoBaselineOpponent:
+    """Load an archived PPO v4 RecurrentPPO .zip checkpoint in pure PyTorch."""
+    return PpoBaselineOpponent(path, deterministic=deterministic, device=device)

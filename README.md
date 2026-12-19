@@ -1,6 +1,12 @@
-# JetBot SumoSim (`JetBotSumo-v0`)
+# JetBot SumoSim (`JetBotSumo-v0`) — World-Space Planning (WSP)
 
-Ein **Gymnasium**- & **MuJoCo**-Environment für 1v1-Robot-Sumo: unser **JetBot Nano** mit 3D-gedruckter Ramme gegen wechselnde Gegner, in einem Nachbau der **echten Arena** (weiße Linie auf glänzendem Laborboden). Input ist das Bild der **Fischaugen-Kamera** des Bots, so wie die echte Kamera es liefert, Output sind die **Motorwerte** wie auf dem echten Bot. Trainiert wird mit **rekurrentem PPO (CNN + LSTM)**, damit der Bot sich merkt, wo der Gegner ist, auch wenn er ihn gerade nicht sieht.
+Ein **MuJoCo**-Simulator + **World-Space Planning (WSP)**-Stack für 1v1-Robot-Sumo: unser **JetBot Nano** mit 3D-gedruckter Ramme gegen wechselnde Gegner in einem Nachbau der **echten Arena** (weiße Linie auf glänzendem Laborboden).
+
+Statt instabilem End-to-End-PPO nutzt der Bot eine modulare, echtzeitfähige WSP-Pipeline für den **Jetson Nano (20 Hz, Kamera-only)**:
+1. **Ego-Encoder (`sumosim/wsp_encoder.py`)** — kompakter CoordConv + Spatial-Softmax CNN (`~135k` Params, `128×96` 4:3-Fischaugenbild), der raum- und pitch-invariant den Vektor zum Arena-Zentrum `(cx_ego, cy_ego)` sowie Gegner-Sichtbarkeit, -Lage und -Ausrichtung schätzt (inkl. TorchScript/ONNX-Export).
+2. **Belief-Observer & Online-Adaption (`sumosim/wsp_belief.py`)** — 14D Alpha-Beta-Observer, kreisförmiges **2D-Bayesian-Belief-Grid** (`~130` Arena-Zellen mit negativer Information im 125°-Sichtkegel) sowie Online-Residuen-Schätzer für eigenen Antrieb (Akku/Grip), Gegner-Schubwiderstand (`m_b/m_a`) und Gegner-Angriffstrieb.
+3. **Grey-Box-Weltmodell (`sumosim/wsp_wm.py`)** — differenzierbare 14D-Physik mit 16 per SysID gefitteten Skalaren, symmetrischem **L4-Rounded-Box-Kontakt** (inkl. Ecken-Drehmoment) und Motor-Latenzpuffer (`~80 ms`).
+4. **Pure-NumPy BPTT-Planer (`sumosim/wsp_planner.py`)** — Stage 1: vektorisiertes 4-Knoten-Halton-CEM; Stage 2: hand-abgeleitetes **Reverse-Mode BPTT + Two-Loop L-BFGS** mit einheitlicher differenzierbarer **Expected-Free-Energy (EFE)**-Zielfunktion (Angriff, Flankieren, Eigensicherheit & aktive Suche ohne State-Machine).
 
 Die Werte für Kamera, Antrieb, Verzögerung und Farben sind aus Teleop-Aufnahmen des echten Bots gemessen (siehe [Realismus](#realismus)).
 
@@ -13,12 +19,12 @@ Die Werte für Kamera, Antrieb, Verzögerung und Farben sind aus Teleop-Aufnahme
 | **Gymnasium-ID** | `JetBotSumo-v0` |
 | **Physik-Engine** | MuJoCo (`500 Hz` Physik, `20 Hz` Steuerung) |
 | **3D-Modelle (im Repo enthalten)** | `assets/JetBot_Nano.stl` (Chassis) + `assets/jetbot_gruppe_c-Body.stl` (Front-Rampe) |
-| **Observation (Input)** | Fischaugen-Kamerabild, echtes 640×480-Bild auf 84×84 verkleinert – `Box(0, 255, shape=(84, 84, 3), dtype=uint8)` |
-| **Action (Output)** | Motorwerte `[links, rechts]` in `[-1, 1]` (Tastgrad, + = vorwärts), wie `robot_server.py` sie annimmt; wirken nach 60–110 ms (Policy läuft auf dem Jetson) |
+| **Observation (Input)** | Fischaugen-Kamerabild, 640×480 exakt 5× auf `128×96` (4:3) verkleinert – `Box(0, 255, shape=(96, 128, 3), dtype=uint8)` |
+| **Action (Output)** | Motorwerte `[links, rechts]` in `[-1, 1]` (Tastgrad, + = vorwärts), wirken nach 60–110 ms |
 | **Arena** | Flach, weiße Linie mit `Ø 1,52 m` innen, `3,5 cm` breit, matt glänzender dunkler Boden, Laborraum mit Zuschauern |
 | **Raus** | sobald ein Rad über der Linie ist, d. h. hinter ihrem Außenrand (`--out-rule wheel`; zum Testen `center`, `full`) |
-| **Gegner** | JetBot mit/ohne Ramme, schwarzes Gehäuse mit Keil, kleiner schwarzer Bot; Spielstile charge/flank/wait/wiggle/evade; Self-Play |
-| **RL-Algorithmus** | sb3-contrib `RecurrentPPO` (`CnnLstmPolicy`); alternativ `PPO` + `VecFrameStack` (`--algo ppo`) |
+| **Gegner** | JetBot mit/ohne Ramme, schwarzes Gehäuse mit Keil, kleiner schwarzer Bot; Spielstile charge/flank/wait/wiggle/evade; WSP Self-Play; archivierter PPO-v4-Baseline-Loader |
+| **Planung & Wahrnehmung** | 16-Param L4-Box-WM + 2D-Belief-Grid + Pure-NumPy BPTT L-BFGS (`EFE`) + ~135k-Param Ego-Encoder |
 
 ---
 
@@ -66,82 +72,42 @@ pytest -v
 
 ---
 
-## Training
+## WSP Workflow: SysID → Encoder-Training → Evaluierung
 
-### 1. Empfohlen: Win-Rate-Curriculum → Vision Self-Play (LSTM)
-Der Agent durchläuft automatisch vier Stufen und steigt auf, wenn er über die letzten 40 Runden die Schwelle erreicht (`--stage-thresholds`), spätestens aber nach 500 000 Schritten in einer Stufe (`--stage-max-steps`):
-- **Stage 0**: Stehender Gegner (`stationary`, Aufstieg ab 50 %). Selbst ein Skript-Bot, der beide Positionen kennt, gewinnt hier nur rund 55 %: schwere, griffige Gegner lassen sich manchmal die ganze Runde nicht wegschieben.
-- **Stage 1**: Gemischte Scripted-Gegner (`mixed`, `strength=0.5`: jede Episode ein anderer Stil, andere Reaktionszeit, anderes Tempo, 8 % stehen nur, 12 % fahren zufällig; Aufstieg ab 50 %)
-- **Stage 2**: Gemischte Scripted-Gegner (`strength=0.9`, Aufstieg ab 45 %)
-- **Stage 3**: **Vision Self-Play** (frühere eigene Versionen als Gegner, 30 % gemischte Scripted-Gegner gegen das Vergessen, dazu in 10 % aller Runden ein stehender Gegner (`--stationary-prob`), damit der Bot nicht auf die Reaktionen seiner Kopien setzt). TensorBoard zeigt dafür `sumo/win_rate_vs_stationary`.
+### 1. Weltmodell-SysID & Gradient-Check
+Fittet die 16 Physik-Skalare des L4-Box-Weltmodells gegen MuJoCo-Rollouts (~25 s) und prüft den analytischen Reverse-Mode-BPTT-Gradienten (`rel_L2 < 1e-6`):
 
-Während des Trainings entstehen alle 100 000 Schritte Videos (`--video-freq`, `0` = aus) in `<save-dir>/videos/`: Arena-Ansicht mit beiden Kamerabildern, je 2 Runden gegen einen stehenden Gegner, gemischte Gegner und sich selbst (`--video-opponents`), immer mit denselben Seeds, mit den Ergebnissen in einer `.txt` daneben. Sie werden in einem eigenen Prozess gerendert, das Training wartet nicht darauf.
+```bash
+uv run sumosim-sysid --episodes 60 --steps 34 --iters 300 --out runs/wsp/sumo_wm.json
+uv run python -m sumosim.wsp_planner --grad-check
+```
+
+### 2. Mix-Datensatz generieren & 128×96 Ego-Encoder trainieren
+Erzeugt parallel einen 50/50-Mix-Datensatz (Zufallsposen über die gesamte Arena + dynamische Kampf-Rollouts inkl. Motion-Blur & Nahkontakt), trainiert den ~135k-Param Ego-Encoder mit Sim2Real-Augmentierung & horizontaler Flip-Symmetrie, exportiert TorchScript/ONNX und rendert (falls vorhanden) direkt ein Diagnose-Overlay auf echten Aufnahmen (`assets/jetbot-recordings/`):
 
 ```bash
 uv run sumosim-train \
-  --mode curriculum \
-  --total-timesteps 2000000 \
-  --n-envs 8 \
-  --save-dir runs/sumo_lstm
+  --frames 80000 \
+  --workers 16 \
+  --epochs 35 \
+  --out-dir runs/wsp
 ```
 
-Ohne GPU schafft ein Laptop rund 150 Schritte/s (8 Umgebungen, CPU-Update), 2 Mio. Schritte dauern dann einige Stunden. Mit `Ctrl+C` lässt sich jederzeit sauber abbrechen; das Modell wird trotzdem als `jetbot_sumo_lstm_final.zip` gespeichert.
+Für ONNX-Export auf Wunsch `pip install -e ".[export]"` (`onnx`, `onnxscript`) installieren; TorchScript (`wsp_encoder.ts`) wird immer automatisch miterzeugt.
 
-### 2. Weitere Trainingsmodi
-
+### 3. Evaluierung, Diagnose-MP4 & Duell gegen den archivierten PPO-v4-Baseline
 ```bash
-# Direkt gegen die gemischten Scripted-Gegner trainieren
-uv run sumosim-train --mode mixed --total-timesteps 500000 --n-envs 8 --save-dir runs/sumo_mixed
+# Kamera-only WSP gegen gemischte Gegner inkl. Diagnose-MP4 (Kamera + 2D-Belief-Heatmap + Trajektorie + Online-Schätzer)
+uv run sumosim-eval --mode vision --encoder runs/wsp/wsp_encoder.pt \
+  --opponent mixed --episodes 10 --record-video runs/wsp/eval_vision_mixed.mp4
 
-# Bestehendes Modell im Self-Play weitertrainieren
-uv run sumosim-train --resume runs/sumo_lstm/jetbot_sumo_lstm_final.zip --mode self_play --total-timesteps 500000 --n-envs 8 --save-dir runs/sumo_selfplay
+# Direkter Vergleich: Kamera-only WSP gegen das archivierte beste PPO-v4-Modell (Pure-PyTorch-Loader ohne SB3)
+uv run sumosim-eval --mode vision --encoder runs/wsp/wsp_encoder.pt \
+  --opponent runs/baselines/ppo_v4_final.zip --episodes 20 --record-video runs/wsp/duel_wsp_vs_ppo_v4.mp4
 
-# Altes Verfahren: PPO ohne Gedächtnis mit 4 gestapelten Bildern
-uv run sumosim-train --algo ppo --mode curriculum --total-timesteps 500000 --n-envs 8 --save-dir runs/sumo_ppo
-
-# Andere Raus-Regel / ohne Zufallsvariation (zum Debuggen)
-uv run sumosim-train --out-rule center --no-randomize --total-timesteps 100000 --save-dir runs/debug
-```
-
-### 3. Live-Metriken in TensorBoard verfolgen
-
-```bash
-uv run tensorboard --logdir runs
-```
-Danach im Browser **`http://localhost:6006`** öffnen. Wichtige Metriken:
-- `sumo/win_rate`, `sumo/loss_rate`, `sumo/contact_rate`, `sumo/curriculum_stage`
-- `rollout/ep_rew_mean`, `rollout/ep_len_mean`, `time/fps`
-
----
-
-## Evaluierung, 3D-Viewer & Videoaufnahme
-
-### Live im interaktiven 3D-MuJoCo-Fenster anschauen
-```bash
-uv run sumosim-eval runs/sumo_lstm/jetbot_sumo_lstm_final.zip \
-  --opponent mixed \
-  --episodes 5 \
-  --deterministic \
-  --human
-```
-
-### MP4-Video aufnehmen (Arena + beide Live-Kamerabilder als Bild-im-Bild)
-```bash
-# Gegen gemischte Scripted-Gegner
-uv run sumosim-eval runs/sumo_lstm/jetbot_sumo_lstm_final.zip \
-  --opponent mixed \
-  --episodes 10 \
-  --deterministic \
-  --record-video runs/eval_mixed.mp4
-
-# Modell gegen sich selbst (beide Bots nutzen nur ihr eigenes Kamerabild)
-uv run sumosim-eval runs/sumo_lstm/jetbot_sumo_lstm_final.zip \
-  --opponent self \
-  --episodes 5 \
-  --record-video runs/eval_self_play.mp4
-
-# Nominaler Bot und Raum statt zufälliger (z. B. zum Vergleich mit echten Videos)
-uv run sumosim-eval runs/sumo_lstm/jetbot_sumo_lstm_final.zip --no-randomize --episodes 5
+# GT- oder GT-FoV-Benchmark (Planer + Belief ohne Encoder-Fehler) / WSP Self-Play / Live-3D-Viewer
+uv run sumosim-eval --mode gt-fov --opponent mixed --episodes 10 --record-video runs/wsp/eval_gtfov.mp4
+uv run sumosim-eval --mode vision --encoder runs/wsp/wsp_encoder.pt --opponent self --episodes 5 --human
 ```
 
 ---
@@ -161,7 +127,7 @@ env = gym.make(
 )
 
 obs, info = env.reset(seed=42)
-# obs: np.ndarray der Form (84, 84, 3), uint8 (Fischaugen-Kamerabild unseres Bots)
+# obs: np.ndarray der Form (96, 128, 3), uint8 (Fischaugen-Kamerabild unseres Bots)
 
 for _ in range(300):
     action = env.action_space.sample()  # [links, rechts] Motorwerte in [-1.0, 1.0]
@@ -192,14 +158,16 @@ sumosim/
 │   ├── blender_room.py            # läuft in Blender: baut die .blend-Datei bzw. liest sie aus
 │   ├── scene.py                   # MuJoCo-MJCF-Szene (Arena, Laborraum, Zuschauer, Bots, Ramme)
 │   ├── fisheye.py                 # Kamera: Fischauge, Farbschattierung, Belichtung, Unschärfe, Rauschen
-│   ├── env.py                     # JetBotSumoEnv (Motormodell, Verzögerung, Randomisierung, Reward)
-│   ├── opponents.py               # Gegner (Stationary, Random, Scripted mit Stilen, Mixed, Policy/LSTM)
+│   ├── env.py                     # JetBotSumoEnv (128x96 Fischauge, Motormodell, Randomisierung, Ego-Labels)
+│   ├── opponents.py               # Gegner (Stationary, Random, Scripted mit Stilen, Mixed, Pure-PyTorch PPO-v4)
+│   ├── wsp_wm.py                  # 14D Grey-Box L4-Box-Weltmodell & SysID-Fitter (sumosim-sysid)
+│   ├── wsp_belief.py              # Ego-Lifting, Alpha-Beta-Observer, 2D-Belief-Grid & Online-Schätzer
+│   ├── wsp_planner.py             # Halton-CEM + Pure-NumPy Exact Reverse-Mode BPTT L-BFGS (EFE)
+│   ├── wsp_encoder.py             # ~135k-Param CoordConv+SpatialSoftmax Ego-Encoder, Trainer & Export (sumosim-train)
 │   ├── calibrate.py               # Messung am echten Bot aus Teleop-Aufnahmen, Replay-Vergleich
-│   ├── domain_gap.py              # Sim- gegen echte Kamerabilder: Kennzahlen und Sim-oder-echt-Klassifikatoren
-│   ├── train.py                   # Training (RecurrentPPO/PPO, Curriculum & Self-Play)
-│   └── evaluate.py                # Evaluierung, 3D-Viewer & MP4-Videoaufnahme
+│   └── evaluate.py                # WSP-Evaluierung, PPO-v4-Duell & Diagnose-MP4 (sumosim-eval)
 ├── tests/
-│   └── test_sumosim.py            # Pytest-Suite (Physik, Kamera, Regeln, Gegner, PPO-/LSTM-Smoke-Tests)
+│   └── test_sumosim.py            # Pytest-Suite (Physik, Kamera, WM-SysID, BPTT grad-check, Belief, Encoder)
 ├── pyproject.toml                 # Projekt- & Abhängigkeitskonfiguration
 └── README.md
 ```

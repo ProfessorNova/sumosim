@@ -1,4 +1,4 @@
-"""Unit and integration tests for JetBotSumoEnv, the camera model and the training pipeline."""
+"""Unit and integration tests for JetBotSumoEnv, the camera model and the WSP stack."""
 
 from __future__ import annotations
 
@@ -11,15 +11,12 @@ import gymnasium as gym
 import numpy as np
 import pytest
 from gymnasium.utils.env_checker import check_env
-from sb3_contrib import RecurrentPPO
-from stable_baselines3 import PPO
-from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack, VecTransposeImage
 
 import sumosim  # noqa: F401
 from sumosim.calibrate import first_order_shift
 from sumosim.env import JetBotSumoEnv
 from sumosim.fisheye import FisheyeCamera, preprocess_real_frame, theta_from_radius
-from sumosim.opponents import MixedOpponent, PolicyOpponent
+from sumosim.opponents import MixedOpponent, PpoBaselineOpponent
 from sumosim.realism import ARENA_RADIUS, Realism
 
 # fixed start: our bot left of the centre facing +x, opponent right of it facing us
@@ -39,10 +36,10 @@ def test_gymnasium_check_env() -> None:
 
 
 def test_registered_env_spaces_and_camera_obs() -> None:
-    env = gym.make("JetBotSumo-v0", img_width=84, img_height=84, opponent_mode="stationary")
+    env = gym.make("JetBotSumo-v0", opponent_mode="stationary")
     try:
         obs, info = env.reset(seed=7)
-        assert obs.shape == (84, 84, 3)
+        assert obs.shape == (96, 128, 3)
         assert obs.dtype == np.uint8
         assert obs.std() > 5.0, "Camera observation should not be blank"
         assert 60 < obs.mean() < 160, "auto exposure should give a normal brightness"
@@ -50,6 +47,7 @@ def test_registered_env_spaces_and_camera_obs() -> None:
         assert np.allclose(env.action_space.low, [-1.0, -1.0])
         assert np.allclose(env.action_space.high, [1.0, 1.0])
         assert info["outcome"] == "ongoing"
+        assert info["wsp_state"].shape == (14,)
     finally:
         env.close()
 
@@ -195,9 +193,7 @@ def test_realism_nominal_is_deterministic() -> None:
     assert a["opponent_type"] == "jetbot_ram"
 
 
-def test_realism_heavy_tail_and_linear_schedule() -> None:
-    from sumosim.train import linear_schedule
-
+def test_realism_heavy_tail() -> None:
     r = Realism()
     rng = np.random.default_rng(0)
     samples = [r.sample(rng, randomize=True) for _ in range(1000)]
@@ -212,11 +208,6 @@ def test_realism_heavy_tail_and_linear_schedule() -> None:
     narrow = Realism(opp_mass=(0.5, 0.9), heavy_opponent_prob=0.5)
     nm = [narrow.sample(rng, randomize=True)["mass_b"] for _ in range(50)]
     assert all(0.5 <= m <= 0.9 for m in nm)
-
-    sched = linear_schedule(1.5e-4, 2e-5)
-    assert sched(1.0) == pytest.approx(1.5e-4)
-    assert sched(0.5) == pytest.approx(0.85e-4)
-    assert sched(0.0) == pytest.approx(2e-5)
 
 
 def test_fisheye_model_and_pipeline() -> None:
@@ -251,7 +242,7 @@ def test_builtin_opponents_and_render(mode: str) -> None:
         env.reset(seed=3)
         for _ in range(10):
             obs, r, term, trunc, info = env.step(env.action_space.sample())
-            assert obs.shape == (84, 84, 3)
+            assert obs.shape == (96, 128, 3)
             assert np.isfinite(r)
             if term or trunc:
                 break
@@ -275,125 +266,138 @@ def test_mixed_opponent_varies_styles() -> None:
     assert len(styles) >= 5
 
 
-def test_ppo_smoke_train_and_vision_self_play(tmp_path: Path) -> None:
-    vec_env = DummyVecEnv([lambda: JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="scripted")])
-    vec_env = VecFrameStack(vec_env, n_stack=2)
-    vec_env = VecTransposeImage(vec_env)
+def test_wsp_world_model_parity_and_mini_sysid(tmp_path: Path) -> None:
+    import torch
 
-    model = PPO(
-        "CnnPolicy",
-        vec_env,
-        n_steps=32,
-        batch_size=16,
-        n_epochs=1,
-        policy_kwargs=dict(features_extractor_kwargs=dict(features_dim=64), net_arch=dict(pi=[32], vf=[32])),
-        device="cpu",
-        verbose=0,
+    from sumosim.wsp_wm import SumoWorldModel, WmParams, collect_sysid_rollouts, fit_sysid, wm_step_numpy_batch
+
+    p = WmParams()
+    wm = SumoWorldModel(p)
+    rng = np.random.default_rng(1)
+    s_np = np.zeros((8, 14), dtype=np.float64)
+    s_np[:, [0, 1, 7, 8]] = rng.uniform(-0.20, 0.20, (8, 4))
+    ya, yb = rng.uniform(-np.pi, np.pi, 8), rng.uniform(-np.pi, np.pi, 8)
+    s_np[:, 2], s_np[:, 3] = np.sin(ya), np.cos(ya)
+    s_np[:, 9], s_np[:, 10] = np.sin(yb), np.cos(yb)
+    s_np[:, [4, 5, 11, 12]] = rng.uniform(-0.7, 0.7, (8, 4))
+    ua = rng.uniform(-1, 1, (8, 2))
+    ub = rng.uniform(-1, 1, (8, 2))
+
+    s_t = wm.step(
+        torch.tensor(s_np, dtype=torch.float64),
+        torch.tensor(ua, dtype=torch.float64),
+        torch.tensor(ub, dtype=torch.float64),
+        own_drive=1.1,
+        opp_resistance=1.7,
+    ).detach().numpy()
+    s_n = wm_step_numpy_batch(s_np, ua, ub, p, own_drive=1.1, opp_resistance=1.7)
+    assert float(np.max(np.abs(s_t - s_n))) < 1e-6
+
+    data = collect_sysid_rollouts(n_episodes=6, steps_per_ep=18, seed=7)
+    fitted, metrics = fit_sysid(data, iters=15, rollout_len=6, verbose=False)
+    out_json = tmp_path / "wm.json"
+    fitted.save(out_json)
+    assert WmParams.load(out_json) == fitted
+    assert metrics["pos_1step_mae_cm"] < 5.0
+
+
+def test_wsp_planner_bptt_grad_check() -> None:
+    from sumosim.wsp_planner import run_grad_check
+
+    res = run_grad_check()
+    assert res["fwd_batch_diff"] < 1e-10, res
+    assert res["grad_rel_l2"] < 1e-6, res
+
+
+def test_wsp_belief_grid_negative_info_and_lifting() -> None:
+    from sumosim.wsp_belief import CircularBeliefGrid, EgoObservation, SumoBeliefObserver
+
+    grid = CircularBeliefGrid(grid_n=13)
+    grid.reset()
+    # Look toward +X with opponent NOT visible -> probability mass must shift away from +X cone
+    p_before = float(grid.prob[grid.active_xy[:, 0] > 0.25].sum())
+    grid.update(ax=0.0, ay=0.0, yaw_a=0.0, p_vis=0.0)
+    p_after = float(grid.prob[grid.active_xy[:, 0] > 0.25].sum())
+    assert p_after < 0.65 * p_before
+    assert abs(float(grid.prob.sum()) - 1.0) < 1e-9
+
+    # Rotation-invariant ego lifting recovers exact arena center distance & opponent coords
+    obs = SumoBeliefObserver()
+    obs.reset()
+    s = obs.update_from_ego(
+        EgoObservation(cx_ego=0.30, cy_ego=-0.10, p_ring=0.95, p_vis=0.95, dx_b=0.45, dy_b=0.05, sin_rel=0.0, cos_rel=-1.0)
     )
-    model.learn(total_timesteps=64)
+    assert np.hypot(s[0], s[1]) == pytest.approx(np.hypot(0.30, 0.10), abs=1e-6)
+    assert np.hypot(s[7] - s[0], s[8] - s[1]) == pytest.approx(np.hypot(0.45, 0.05), abs=1e-6)
+    assert obs.grid.certainty() > 0.30
 
-    ckpt = tmp_path / "ppo_test.zip"
-    model.save(str(ckpt))
-    vec_env.close()
 
-    eval_env = JetBotSumoEnv(img_width=64, img_height=64)
+def test_wsp_encoder_architecture_and_export(tmp_path: Path) -> None:
+    import torch
+
+    from sumosim.wsp_encoder import WspEgoEncoder, _encoder_loss, count_parameters, export_encoder, load_encoder, save_encoder
+
+    enc = WspEgoEncoder()
+    assert count_parameters(enc) < 250_000
+    x = torch.rand(4, 3, 96, 128)
+    y = torch.zeros(4, 10)
+    y[:, 2] = 1.0
+    y[:, 3] = 1.0
+    y[:, 7] = 1.0
+    out = enc(x)
+    assert out.shape == (4, 10)
+    loss, _ = _encoder_loss(out, y)
+    assert torch.isfinite(loss)
+
+    pred = enc.predict_frame(np.zeros((96, 128, 3), dtype=np.uint8))
+    assert 0.0 <= pred.p_vis <= 1.0 and 0.0 <= pred.p_ring <= 1.0
+
+    ckpt = tmp_path / "enc.pt"
+    enc.eval()
+    save_encoder(enc, ckpt)
+    reloaded = load_encoder(ckpt)
+    assert torch.allclose(enc(x), reloaded(x), atol=1e-5)
+    exported = export_encoder(reloaded, tmp_path / "export")
+    assert Path(exported["torchscript"]).exists()
+
+
+def test_wsp_end_to_end_overlay_and_ppo_v4_baseline() -> None:
+    from sumosim.evaluate import WspController, compose_diagnostic_frame
+    from sumosim.wsp_encoder import WspEgoEncoder
+    from sumosim.wsp_planner import PlannerConfig
+    from sumosim.wsp_wm import WmParams
+
+    wm = WmParams()
+    enc = WspEgoEncoder()
+    ctrl_vis = WspController(wm, mode="vision", encoder=enc, planner_cfg=PlannerConfig(cem_samples=32, lbfgs_iters=3))
+    env = JetBotSumoEnv(opponent_mode="stationary", randomize=False, render_mode="rgb_array", render_width=320, render_height=240)
     try:
-        eval_env.load_opponent_model(ckpt, n_stack=2, deterministic=True, device="cpu")
-        assert isinstance(eval_env._opponent, PolicyOpponent)
-        obs, _ = eval_env.reset(seed=11)
-        assert obs.shape == (64, 64, 3)
-        for _ in range(10):
-            _, _, term, trunc, _ = eval_env.step(np.array([0.5, 0.5], dtype=np.float32))
+        obs, info = env.reset(seed=0, options={"start": FACE_OFF})
+        ctrl_vis.reset()
+        for _ in range(4):
+            act = ctrl_vis.act(obs, info["wsp_state"])
+            assert act.shape == (2,) and np.all(np.isfinite(act))
+            obs, _, term, trunc, info = env.step(act)
             if term or trunc:
                 break
-    finally:
-        eval_env.close()
+        frame = env.render()
+        assert frame is not None
+        diag = compose_diagnostic_frame(frame, ctrl_vis, "test", info["wsp_state"])
+        assert diag.shape == (240, 320 + 260, 3)
 
-
-def test_lstm_smoke_train_and_recurrent_self_play(tmp_path: Path) -> None:
-    vec_env = VecTransposeImage(DummyVecEnv([lambda: JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="mixed")]))
-    model = RecurrentPPO(
-        "CnnLstmPolicy",
-        vec_env,
-        n_steps=32,
-        batch_size=16,
-        n_epochs=1,
-        policy_kwargs=dict(features_extractor_kwargs=dict(features_dim=64), lstm_hidden_size=32,
-                           net_arch=dict(pi=[32], vf=[32])),
-        device="cpu",
-        verbose=0,
-    )
-    model.learn(total_timesteps=64)
-    ckpt = tmp_path / "lstm_test.zip"
-    model.save(str(ckpt))
-    vec_env.close()
-
-    eval_env = JetBotSumoEnv(img_width=64, img_height=64)
-    try:
-        eval_env.load_opponent_model(ckpt, n_stack=1, deterministic=True, device="cpu")
-        opp = eval_env._opponent
-        assert isinstance(opp, PolicyOpponent) and opp.recurrent
-        eval_env.reset(seed=5)
-        for _ in range(6):
-            _, _, term, trunc, _ = eval_env.step(np.array([0.3, 0.3], dtype=np.float32))
-            if term or trunc:
-                break
-        assert opp._state is not None, "the opponent's LSTM state should be carried between steps"
-    finally:
-        eval_env.close()
-
-
-def test_minimalist_reward_and_dagger_warmstart(tmp_path: Path) -> None:
-    from sumosim.dagger import dagger_warmstart
-
-    # Default reward is purely terminal: 0 on ongoing steps, +1.0..+1.3 on win, -1.0 on loss, -0.4 on timeout
-    env = JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="stationary", randomize=False, max_steps=15)
-    try:
-        env.reset(seed=0, options={"start": FACE_OFF})
-        _, r0, term, trunc, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
-        assert not term and not trunc and r0 == 0.0
-        for _ in range(14):
-            _, r_end, term, trunc, info = env.step(np.array([0.0, 0.0], dtype=np.float32))
-        assert trunc and info["outcome"] == "timeout" and r_end == pytest.approx(-0.4)
-
-        env.reset(seed=0, options={"start": FACE_OFF})
-        a = env.expert_action()
-        assert a.shape == (2,) and a[0] > 0.8 and a[1] > 0.8
+        # Verify archived PPO v4 baseline loads in pure PyTorch and duels seamlessly at 128x96
+        ppo_ckpt = Path(__file__).resolve().parent.parent / "runs" / "baselines" / "ppo_v4_final.zip"
+        if ppo_ckpt.exists():
+            env.load_opponent_model(ppo_ckpt, deterministic=True, device="cpu")
+            assert isinstance(env._opponent, PpoBaselineOpponent)
+            obs, info = env.reset(seed=2)
+            for _ in range(5):
+                obs, _, term, trunc, info = env.step(np.array([0.4, 0.4], dtype=np.float32))
+                if term or trunc:
+                    break
+            assert env._opponent._state is not None
     finally:
         env.close()
-
-    # DAgger warm-start + critic warmup runs cleanly on CnnLstmPolicy and saves a reloadable model
-    from stable_baselines3.common.vec_env import VecNormalize
-
-    vec_env = VecTransposeImage(DummyVecEnv([lambda: JetBotSumoEnv(img_width=64, img_height=64, opponent_mode="stationary", max_steps=20)]))
-    vec_env = VecNormalize(vec_env, norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=0.99)
-    model = RecurrentPPO(
-        "CnnLstmPolicy",
-        vec_env,
-        n_steps=16,
-        batch_size=16,
-        n_epochs=1,
-        policy_kwargs=dict(features_extractor_kwargs=dict(features_dim=32), lstm_hidden_size=16,
-                           net_arch=dict(pi=[16], vf=[16]), log_std_init=-0.7),
-        device="cpu",
-        verbose=0,
-    )
-    ckpt = tmp_path / "dagger_test.zip"
-    stats = dagger_warmstart(
-        model=model,
-        vec_env=vec_env,
-        total_steps=48,
-        n_iters=2,
-        epochs_per_iter=1,
-        critic_epochs=1,
-        batch_seqs=2,
-        seq_len=16,
-        save_path=ckpt,
-        verbose=0,
-    )
-    assert np.isfinite(stats["bc_mse"]) and ckpt.exists()
-    model.learn(total_timesteps=32)
-    vec_env.close()
 
 
 def test_recordings_are_found_by_name(tmp_path, monkeypatch) -> None:
@@ -420,43 +424,25 @@ def test_own_ram_can_be_hidden_from_our_camera_only() -> None:
             # the ram is only hidden while our camera renders: physics and other views keep it
             assert np.all(env.model.geom_rgba[env._own_ram, 3] > 0)
             assert env.model.geom_contype[env._own_ram].all()
-        bottom = seen[True][74:], seen[False][74:]
+        bottom = seen[True][84:], seen[False][84:]
         assert bottom[0].mean() < bottom[1].mean() - 2.0, "the ram tips darken the bottom edge"
-        assert np.abs(seen[True][:56] - seen[False][:56]).mean() < 0.5, "nothing else changes"
+        assert np.abs(seen[True][:64] - seen[False][:64]).mean() < 0.5, "nothing else changes"
     finally:
         env.close()
 
 
 def test_ceiling_is_bright_like_in_the_real_frames() -> None:
-    """Real 84x84 frames: top band ~1.7x brighter than the floor in front of the bot."""
+    """Real frames: top band ~1.7x brighter than the floor in front of the bot."""
     env = JetBotSumoEnv(opponent_mode="stationary", randomize=False)
     try:
         ratios = []
         for seed in range(4):
             obs, _ = env.reset(seed=seed)
             lum = obs.astype(float) @ np.array([0.299, 0.587, 0.114])
-            ratios.append(lum[:12].mean() / lum[62:78, 30:54].mean())
+            ratios.append(lum[:14].mean() / lum[70:88, 46:82].mean())
         assert 1.3 < float(np.median(ratios)) < 2.3, ratios
     finally:
         env.close()
-
-
-def test_training_records_videos(tmp_path: Path) -> None:
-    from sumosim.train import VideoCallback
-
-    vec_env = VecTransposeImage(DummyVecEnv([lambda: JetBotSumoEnv(img_width=84, img_height=84, opponent_mode="stationary")]))
-    model = RecurrentPPO("CnnLstmPolicy", vec_env, n_steps=16, batch_size=16, n_epochs=1, device="cpu", verbose=0,
-                         policy_kwargs=dict(features_extractor_kwargs=dict(features_dim=32), lstm_hidden_size=16,
-                                            net_arch=dict(pi=[16], vf=[16])))
-    cb = VideoCallback(tmp_path / "videos", freq=16, opponents=["stationary"], episodes=1,
-                       extra_args=["--max-steps", "8"], verbose=0)
-    model.learn(total_timesteps=32, callback=cb)
-    vec_env.close()
-    videos = sorted((tmp_path / "videos").glob("*.mp4"))
-    assert videos, sorted(p.name for p in (tmp_path / "videos").iterdir())
-    assert videos[0].name == "step_00000000_vs_stationary.mp4"
-    assert "Wins:" in videos[0].with_suffix(".txt").read_text()
-    assert not list((tmp_path / "videos").glob("*.zip")), "snapshots are removed after rendering"
 
 
 def test_sun_shines_through_the_windows_unless_the_blinds_are_down() -> None:

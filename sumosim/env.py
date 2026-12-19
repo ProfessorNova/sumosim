@@ -30,19 +30,18 @@ import numpy as np
 from gymnasium import spaces
 from PIL import Image, ImageDraw
 
-from sumosim.fisheye import FisheyeCamera, pinhole_layout
+from sumosim.fisheye import FisheyeCamera, THETA_LIMIT, pinhole_layout
 from sumosim.opponents import (
     BotState,
     OpponentController,
-    PolicyOpponent,
+    PpoBaselineOpponent,
     RandomOpponent,
     ScriptedSumoOpponent,
     StationaryOpponent,
-    VisionSumoTeacher,
-    load_policy,
+    load_ppo_baseline,
     make_mixed_opponent,
 )
-from sumosim.realism import CAMERA_POS, MOTOR_REF_VOLTAGE, Realism
+from sumosim.realism import CAMERA_POS, CAMERA_SIZE, MOTOR_REF_VOLTAGE, Realism
 from sumosim.room import RoomLayout, geom_name, load_layout
 from sumosim.scene import (
     DEFAULT_RAMP_STL_PATH,
@@ -178,15 +177,14 @@ class JetBotSumoEnv(gym.Env):
         self,
         stl_path: str | Path = DEFAULT_STL_PATH,
         ramp_stl_path: str | Path | None = DEFAULT_RAMP_STL_PATH,
-        img_width: int = 84,
-        img_height: int = 84,
+        img_width: int = 128,
+        img_height: int = 96,
         frame_skip: int = 25,
         max_steps: int = 300,
         ring_radius: float = RING_RADIUS,
         opponent_mode: str = "scripted",
         opponent_strength: float = 0.85,
         opponent_controller: OpponentController | None = None,
-        dense_reward: bool = False,
         randomize: bool = True,
         realism: Realism | None = None,
         out_rule: str = "wheel",
@@ -217,7 +215,6 @@ class JetBotSumoEnv(gym.Env):
         self.frame_skip = int(frame_skip)
         self.max_steps = int(max_steps)
         self.ring_radius = float(ring_radius)
-        self.dense_reward = bool(dense_reward)
         self.randomize = bool(randomize)
         self.realism = realism if realism is not None else Realism()
         self.out_rule = out_rule
@@ -272,14 +269,11 @@ class JetBotSumoEnv(gym.Env):
         self.stationary_prob = float(stationary_prob)
         self._stationary = StationaryOpponent()
         self._episode_opponent: OpponentController = self._opponent
-        self._teacher = VisionSumoTeacher()
         self._last_in_contact = False
+        self._ring_pts = self._build_ring_sample_points()
 
         self.episode_params: dict[str, Any] = {}
         self._step_count = 0
-        self._prev_dist = 0.0
-        self._prev_opp_r = 0.0
-        self._prev_opp_pos = np.zeros(2, dtype=np.float64)
         self._last_obs_a: np.ndarray | None = None
         self._last_obs_b: np.ndarray | None = None
         self._queues: dict[str, deque] = {"bot_a": deque(), "bot_b": deque()}
@@ -308,6 +302,8 @@ class JetBotSumoEnv(gym.Env):
         self._wheel_geom = {p: (self._id(G, f"{p}_left_wheel_col"), self._id(G, f"{p}_right_wheel_col")) for p in ("bot_a", "bot_b")}
         root = {p: self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{p}_root") for p in ("bot_a", "bot_b")}
         self._qpos_adr = {p: int(m.jnt_qposadr[j]) for p, j in root.items()}
+        self._qvel_adr = {p: int(m.jnt_dofadr[j]) for p, j in root.items()}
+        self._body_to_prefix = {self._body[p]: p for p in ("bot_a", "bot_b")}
         A = mujoco.mjtObj.mjOBJ_ACTUATOR
         self._act = {p: (self._id(A, f"{p}_left_act"), self._id(A, f"{p}_right_act")) for p in ("bot_a", "bot_b")}
         self._cam = {p: self._id(mujoco.mjtObj.mjOBJ_CAMERA, f"{p}_cam") for p in ("bot_a", "bot_b")}
@@ -407,12 +403,11 @@ class JetBotSumoEnv(gym.Env):
     def load_opponent_model(
         self,
         model_path: str | Path,
-        n_stack: int = 1,
-        deterministic: bool = False,
+        deterministic: bool = True,
         device: str = "cpu",
     ) -> None:
-        """Load a PPO or RecurrentPPO checkpoint as the vision-based opponent (self-play)."""
-        self.set_opponent(PolicyOpponent(load_policy(model_path, device=device), n_stack=n_stack, deterministic=deterministic))
+        """Load an archived PPO v4 checkpoint as a standalone pure-PyTorch vision opponent."""
+        self.set_opponent(load_ppo_baseline(model_path, deterministic=deterministic, device=device))
 
     # ------------------------------------------------------------------
     # Per-episode randomisation
@@ -724,13 +719,155 @@ class JetBotSumoEnv(gym.Env):
     # ------------------------------------------------------------------
     # State & observation helpers
     # ------------------------------------------------------------------
+    def _build_ring_sample_points(self, n: int = 48) -> np.ndarray:
+        ang = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+        r = self.ring_radius - 0.5 * RING_LINE_WIDTH
+        return np.stack([r * np.cos(ang), r * np.sin(ang), np.full_like(ang, 0.002)], axis=1)
+
     def _get_bot_state(self, body_id: int) -> BotState:
         pos = self.data.xpos[body_id].copy()
         xmat = self.data.xmat[body_id].reshape(3, 3)
         yaw = float(np.arctan2(xmat[1, 0], xmat[0, 0]))
         up_z = float(xmat[2, 2])
-        vel = self.data.cvel[body_id, 3:6].copy()
-        return BotState(pos=pos, yaw=yaw, vel=vel, up_z=up_z)
+        prefix = self._body_to_prefix[body_id]
+        dof = self._qvel_adr[prefix]
+        # Freejoint qvel[0:3] is exact world linear velocity of body origin xpos (unlike cvel which is CoM)
+        vel = self.data.qvel[dof : dof + 3].copy()
+        ang_vel = float(self.data.cvel[body_id, 2])
+        return BotState(pos=pos, yaw=yaw, vel=vel, up_z=up_z, ang_vel=ang_vel)
+
+    def get_wsp_state(self) -> np.ndarray:
+        """Exact 14D world-space state ``[ax, ay, sin_a, cos_a, avx, avy, ava, bx, by, sin_b, cos_b, bvx, bvy, bva]``."""
+        sa = self._get_bot_state(self._bot_a_body_id)
+        sb = self._get_bot_state(self._bot_b_body_id)
+        return np.array(
+            [
+                sa.pos[0], sa.pos[1], math.sin(sa.yaw), math.cos(sa.yaw),
+                sa.vel[0], sa.vel[1], sa.ang_vel,
+                sb.pos[0], sb.pos[1], math.sin(sb.yaw), math.cos(sb.yaw),
+                sb.vel[0], sb.vel[1], sb.ang_vel,
+            ],
+            dtype=np.float64,
+        )
+
+    def _project_points_fisheye(self, pts_world: np.ndarray, prefix: str = "bot_a") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Project ``(N, 3)`` world points into ``prefix``'s fisheye image.
+
+        Returns ``(u_norm, v_norm, in_bounds)`` where ``u_norm, v_norm`` are in ``[0, 1]`` when visible.
+        """
+        cam_id = self._cam[prefix]
+        cam_pos = self.data.cam_xpos[cam_id]
+        cam_xmat = self.data.cam_xmat[cam_id].reshape(3, 3)
+        rel = (pts_world - cam_pos) @ cam_xmat  # columns: right (+x), up (+y), -forward (+z)
+        x_r = rel[:, 0]
+        y_d = -rel[:, 1]
+        z_f = -rel[:, 2]
+        rho = np.hypot(x_r, y_d)
+        theta = np.arctan2(rho, np.maximum(z_f, 1e-6))
+
+        p = self.episode_params
+        focal = float(p.get("focal_640", 300.0))
+        k1 = float(p.get("k1", -0.03))
+        pdx = float(p.get("principal_dx", 0.0))
+        pdy = float(p.get("principal_dy", 0.0))
+
+        r_px = focal * (theta + k1 * (theta ** 3))
+        scale = np.where(rho > 1e-8, r_px / np.maximum(rho, 1e-8), 0.0)
+        rw, rh = CAMERA_SIZE
+        u = (rw * 0.5 + pdx + x_r * scale) / rw
+        v = (rh * 0.5 + pdy + y_d * scale) / rh
+        in_bounds = (z_f > 0.025) & (theta < THETA_LIMIT) & (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+        return u, v, in_bounds
+
+    def get_ego_labels(self, prefix: str = "bot_a") -> dict[str, Any]:
+        """Ground-truth rotation-invariant ego-frame supervision labels for the WSP encoder."""
+        if prefix == "bot_a":
+            sa = self._get_bot_state(self._bot_a_body_id)
+            sb = self._get_bot_state(self._bot_b_body_id)
+        else:
+            sa = self._get_bot_state(self._bot_b_body_id)
+            sb = self._get_bot_state(self._bot_a_body_id)
+
+        ca, sa_sin = math.cos(sa.yaw), math.sin(sa.yaw)
+        # Arena center (0, 0) in ego frame (+x forward, +y left)
+        cx_ego = -sa.pos[0] * ca - sa.pos[1] * sa_sin
+        cy_ego = sa.pos[0] * sa_sin - sa.pos[1] * ca
+
+        # Opponent position & relative yaw in ego frame
+        dx_w = sb.pos[0] - sa.pos[0]
+        dy_w = sb.pos[1] - sa.pos[1]
+        dx_b = dx_w * ca + dy_w * sa_sin
+        dy_b = -dx_w * sa_sin + dy_w * ca
+        rel_yaw = sb.yaw - sa.yaw
+        sin_rel = math.sin(rel_yaw)
+        cos_rel = math.cos(rel_yaw)
+
+        # Project 5 opponent body points (center + front/rear/left/right) into camera
+        cb, sb_sin = math.cos(sb.yaw), math.sin(sb.yaw)
+        local_offsets = np.array([
+            [0.0, 0.0, 0.055],
+            [0.075, 0.0, 0.045],
+            [-0.075, 0.0, 0.045],
+            [0.0, 0.058, 0.045],
+            [0.0, -0.058, 0.045],
+            [0.0, 0.0, 0.090],
+        ], dtype=np.float64)
+        rot_b = np.array([[cb, -sb_sin, 0.0], [sb_sin, cb, 0.0], [0.0, 0.0, 1.0]])
+        opp_pts = sb.pos[None, :] + local_offsets @ rot_b.T
+        u_opp, v_opp, vis_pts = self._project_points_fisheye(opp_pts, prefix=prefix)
+        opp_visible = bool(vis_pts.sum() >= 2 or vis_pts[0])
+        if vis_pts.any():
+            u_b = float(np.clip(u_opp[vis_pts].mean(), 0.0, 1.0))
+            v_b = float(np.clip(v_opp[vis_pts].mean(), 0.0, 1.0))
+        else:
+            u_b = float(np.clip(u_opp[0], 0.0, 1.0))
+            v_b = float(np.clip(v_opp[0], 0.0, 1.0))
+
+        # White ring visibility (excluding points directly occluded behind a close opponent)
+        u_ring, v_ring, vis_ring = self._project_points_fisheye(self._ring_pts, prefix=prefix)
+        if opp_visible and vis_ring.any():
+            opp_dist = max(math.hypot(dx_b, dy_b), 0.12)
+            # Angular occlusion shadow cone of opponent body (~0.09 m half-width)
+            opp_ang = math.atan2(dy_b, dx_b)
+            occ_half = math.atan2(0.095, opp_dist)
+            ring_rel = self._ring_pts[:, :2] - sa.pos[None, :2]
+            ring_dist = np.linalg.norm(ring_rel, axis=1)
+            ring_dx = ring_rel[:, 0] * ca + ring_rel[:, 1] * sa_sin
+            ring_dy = -ring_rel[:, 0] * sa_sin + ring_rel[:, 1] * ca
+            ring_ang = np.arctan2(ring_dy, ring_dx)
+            ang_diff = np.abs((ring_ang - opp_ang + np.pi) % (2.0 * np.pi) - np.pi)
+            occluded = (ring_dist > opp_dist) & (ang_diff < occ_half)
+            vis_ring = vis_ring & (~occluded)
+        ring_visible = bool(vis_ring.sum() >= 2)
+
+        return {
+            "cx_ego": float(cx_ego),
+            "cy_ego": float(cy_ego),
+            "ring_visible": ring_visible,
+            "opp_visible": opp_visible,
+            "dx_b": float(dx_b),
+            "dy_b": float(dy_b),
+            "sin_rel": float(sin_rel),
+            "cos_rel": float(cos_rel),
+            "u_b": u_b,
+            "v_b": v_b,
+        }
+
+    def render_pose(
+        self,
+        pose_a: tuple[float, float, float],
+        pose_b: tuple[float, float, float],
+        yaw_rate_a: float = 0.0,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Teleport both bots inside the current episode scene and return ``(obs_a, ego_labels)``."""
+        self._set_bot_pose(self._qpos_adr["bot_a"], pose_a[0], pose_a[1], 0.001, pose_a[2])
+        self._set_bot_pose(self._qpos_adr["bot_b"], pose_b[0], pose_b[1], 0.001, pose_b[2])
+        self.data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+        raw = self._render_pinhole("bot_a")
+        obs = self._fish["bot_a"].process(raw, yaw_rate_a, self.np_random, effects=self.camera_effects)
+        labels = self.get_ego_labels("bot_a")
+        return obs, labels
 
     def out_radius(self, prefix: str) -> float:
         """Distance from the arena centre that decides ring-out under ``out_rule``."""
@@ -879,14 +1016,11 @@ class JetBotSumoEnv(gym.Env):
         stationary = self.stationary_prob > 0 and rng.random() < self.stationary_prob
         self._episode_opponent = self._stationary if stationary else self._opponent
         self._episode_opponent.reset(self.np_random)
-        self._teacher.reset()
         self._last_in_contact = False
 
         state_a = self._get_bot_state(self._bot_a_body_id)
         state_b = self._get_bot_state(self._bot_b_body_id)
-        self._prev_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
-        self._prev_opp_r = float(np.linalg.norm(state_b.pos[:2]))
-        self._prev_opp_pos = state_b.pos[:2].copy()
+        dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
@@ -895,24 +1029,13 @@ class JetBotSumoEnv(gym.Env):
         info = {
             "ego_pos": state_a.pos.copy(),
             "opp_pos": state_b.pos.copy(),
-            "distance": self._prev_dist,
+            "distance": dist,
             "outcome": "ongoing",
             "opponent_type": p["opponent_type"],
             "opponent_stationary": self._opponent_is_stationary(),
+            "wsp_state": self.get_wsp_state(),
         }
         return obs_a, info
-
-    def expert_action(self) -> np.ndarray:
-        """Vision-consistent teacher action for ``bot_a`` at the current simulation state."""
-        state_a = self._get_bot_state(self._bot_a_body_id)
-        state_b = self._get_bot_state(self._bot_b_body_id)
-        return self._teacher.act(
-            own_state=state_a,
-            target_state=state_b,
-            ring_radius=self.ring_radius,
-            own_edge_r=self.out_radius("bot_a"),
-            in_contact=self._last_in_contact,
-        )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         state_a_pre = self._get_bot_state(self._bot_a_body_id)
@@ -974,72 +1097,20 @@ class JetBotSumoEnv(gym.Env):
         reward = 0.0
         outcome = "ongoing"
         if opp_out and not ego_out:
-            if self.dense_reward:
-                speed_bonus = 3.0 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
-                reward += 15.0 + speed_bonus
-            else:
-                speed_bonus = 0.3 * max(0.0, 1.0 - self._step_count / max(1, self.max_steps))
-                reward += 1.0 + speed_bonus
+            reward = 1.0
             outcome = "win"
         elif ego_out and not opp_out:
-            reward -= 10.0 if self.dense_reward else 1.0
+            reward = -1.0
             outcome = "loss"
         elif ego_out and opp_out:
             outcome = "draw"
         elif truncated:
-            if self.dense_reward:
-                ego_r_end = float(np.linalg.norm(state_a.pos[:2]))
-                opp_r_end = float(np.linalg.norm(state_b.pos[:2]))
-                reward += -5.0 + float(np.clip((opp_r_end - ego_r_end) * 2.5, -1.0, 1.0))
-            else:
-                reward -= 0.4
             outcome = "timeout"
 
         curr_dist = float(np.linalg.norm(state_b.pos[:2] - state_a.pos[:2]))
         curr_ego_r = float(np.linalg.norm(state_a.pos[:2]))
         curr_opp_r = float(np.linalg.norm(state_b.pos[:2]))
         ego_edge = self.out_radius("bot_a")
-
-        if self.dense_reward:
-            to_opp = state_b.pos[:2] - state_a.pos[:2]
-            dist_safe = max(curr_dist, 1e-6)
-            heading_vec = np.array([np.cos(state_a.yaw), np.sin(state_a.yaw)])
-            cos_align = float(np.dot(heading_vec, to_opp / dist_safe))
-            forward_cmd = 0.5 * float(act_a[0] + act_a[1])
-            d_dist = self._prev_dist - curr_dist
-            d_opp_r = curr_opp_r - self._prev_opp_r
-            push_along_heading = float(np.dot(state_b.pos[:2] - self._prev_opp_pos, heading_vec))
-            moving_opp_out = d_opp_r > 5e-4  # > 1 cm/s outward
-            moving_opp = moving_opp_out or (push_along_heading > 1e-3)  # also counts pushing across center
-            ramming = in_contact and cos_align > 0.30 and forward_cmd > 0.25
-
-            # 1. facing the opponent (smaller than the time penalty, so staring is net-negative)
-            reward += 0.008 * max(0.0, cos_align)
-            # 2. driving forward while aligned (only while approaching or moving the opponent,
-            #    so stalling nose-to-nose against an opponent cannot be farmed)
-            if cos_align > 0.30 and forward_cmd > 0.05 and (not in_contact or moving_opp):
-                reward += 0.014 * cos_align * forward_cmd
-            # 3. approach (potential-based, symmetric clip prevents oscillation farming)
-            reward += float(np.clip(2.0 * d_dist, -0.15, 0.15))
-            # 4. opponent pushed towards the line (potential-based, symmetric clip)
-            reward += float(np.clip(5.0 * d_opp_r, -0.35, 0.35))
-            # 5. ramming contact: real bonus only when actually moving the opponent; tiny signal
-            #    during deadlocked contact so stalemate stays strictly net-negative per step
-            if ramming:
-                if moving_opp:
-                    reward += 0.025 + float(np.clip(1.5 * max(0.0, push_along_heading), 0.0, 0.10))
-                else:
-                    reward += 0.004
-            # 6. own wheels close to the line (suppressed while finishing an outward push)
-            margin = self.ring_radius - 0.12
-            if ego_edge > margin and not (ramming and moving_opp_out and curr_opp_r > curr_ego_r):
-                reward -= 0.05 * min((ego_edge - margin) / 0.12, 1.5)
-            # 7. time
-            reward -= 0.015
-
-        self._prev_dist = curr_dist
-        self._prev_opp_r = curr_opp_r
-        self._prev_opp_pos = state_b.pos[:2].copy()
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
@@ -1060,6 +1131,7 @@ class JetBotSumoEnv(gym.Env):
             "action_b": act_b,
             "opponent_type": self.episode_params.get("opponent_type"),
             "opponent_stationary": self._opponent_is_stationary(),
+            "wsp_state": self.get_wsp_state(),
         }
 
         if self.render_mode == "human":

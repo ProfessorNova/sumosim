@@ -1,11 +1,23 @@
-"""Evaluation & video recording script for trained JetBot Sumo models (PPO or RecurrentPPO)."""
+"""Evaluation, PPO-v4 head-to-head benchmarking, and diagnostic video recording for WSP-Sumo.
+
+Supports three control modes for our bot (``bot_a``):
+  - ``--mode vision --encoder runs/wsp/wsp_encoder.pt`` : full camera-only WSP (Encoder -> Observer/Belief -> BPTT Planner)
+  - ``--mode gt``                                       : privileged 14D state -> Online Estimators -> BPTT Planner
+  - ``--mode gt-fov``                                   : 125-deg FoV-masked GT -> 2D Belief Grid -> EFE BPTT Planner
+
+Opponents (``--opponent``):
+  ``stationary``, ``random``, ``scripted``, ``mixed``, ``self`` (WSP vs WSP), or path to an archived
+  PPO ``.zip`` checkpoint (e.g. ``runs/baselines/ppo_v4_final.zip``).
+"""
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
-from collections import deque
 from pathlib import Path
+import time
+from typing import Any
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
@@ -14,13 +26,263 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from sumosim.env import JetBotSumoEnv
-from sumosim.opponents import PolicyOpponent, load_policy
+from sumosim.opponents import BotState, load_ppo_baseline
+from sumosim.realism import ARENA_RADIUS
 from sumosim.scene import DEFAULT_RAMP_STL_PATH, DEFAULT_STL_PATH
+from sumosim.wsp_belief import EgoObservation, SumoBeliefObserver
+from sumosim.wsp_encoder import DEFAULT_ENC_DIR, WspEgoEncoder, load_encoder
+from sumosim.wsp_planner import PlannerConfig, WspSumoPlanner
+from sumosim.wsp_wm import DEFAULT_WM_PATH, WmParams
+
+
+class WspController:
+    """Complete WSP controller bundling optional Ego-Encoder, Belief Observer & BPTT Planner."""
+
+    def __init__(
+        self,
+        wm_params: WmParams,
+        mode: str = "gt",
+        encoder: WspEgoEncoder | None = None,
+        planner_cfg: PlannerConfig | None = None,
+        ring_radius: float = ARENA_RADIUS,
+        device: str = "cpu",
+    ) -> None:
+        if mode not in ("vision", "gt", "gt-fov"):
+            raise ValueError(f"Unknown mode '{mode}' (choose 'vision', 'gt', or 'gt-fov')")
+        if mode == "vision" and encoder is None:
+            raise ValueError("Vision mode requires a loaded WspEgoEncoder.")
+        self.mode = mode
+        self.encoder = encoder.to(device).eval() if encoder is not None else None
+        self.device = device
+        self.observer = SumoBeliefObserver(wm_params=wm_params, ring_radius=ring_radius)
+        self.planner = WspSumoPlanner(wm_params=wm_params, cfg=planner_cfg)
+        self.last_ego_obs: EgoObservation | None = None
+        self.last_plan_ms: float = 0.0
+        self.last_enc_ms: float = 0.0
+        self.last_action: np.ndarray = np.zeros(2, dtype=np.float32)
+
+    def reset(self) -> None:
+        self.observer.reset()
+        self.planner.reset()
+        self.last_ego_obs = None
+        self.last_plan_ms = 0.0
+        self.last_enc_ms = 0.0
+        self.last_action = np.zeros(2, dtype=np.float32)
+
+    def act(self, obs_rgb: np.ndarray, wsp_state_gt: np.ndarray | None = None) -> np.ndarray:
+        if self.mode == "vision":
+            assert self.encoder is not None
+            t0 = time.perf_counter()
+            ego = self.encoder.predict_frame(obs_rgb, device=self.device)
+            self.last_enc_ms = (time.perf_counter() - t0) * 1000.0
+            self.last_ego_obs = ego
+            self.observer.update_from_ego(ego)
+        else:
+            if wsp_state_gt is None:
+                raise ValueError("GT mode requires wsp_state_gt from env info.")
+            self.last_enc_ms = 0.0
+            self.last_ego_obs = None
+            self.observer.update_from_gt(wsp_state_gt, simulate_fov=(self.mode == "gt-fov"))
+
+        t1 = time.perf_counter()
+        action = self.planner.act_from_observer(self.observer)
+        self.last_plan_ms = (time.perf_counter() - t1) * 1000.0
+        self.observer.record_action(action)
+        self.last_action = action
+        return action
+
+
+class WspOpponent:
+    """Adapter allowing a ``WspController`` to drive ``bot_b`` (for WSP vs WSP self-play)."""
+
+    uses_camera: bool = True
+
+    def __init__(self, controller: WspController) -> None:
+        self.ctrl = controller
+        self.uses_camera = controller.mode == "vision"
+
+    def reset(self, rng: np.random.Generator) -> None:
+        self.ctrl.reset()
+
+    def act(
+        self,
+        obs: np.ndarray | None,
+        own_state: BotState,
+        target_state: BotState,
+        ring_radius: float,
+    ) -> np.ndarray:
+        if self.ctrl.mode == "vision":
+            if obs is None:
+                raise ValueError("Vision WspOpponent requires opponent camera obs.")
+            return self.ctrl.act(obs, None)
+        s14 = np.array(
+            [
+                own_state.pos[0], own_state.pos[1], math.sin(own_state.yaw), math.cos(own_state.yaw),
+                own_state.vel[0], own_state.vel[1], own_state.ang_vel,
+                target_state.pos[0], target_state.pos[1], math.sin(target_state.yaw), math.cos(target_state.yaw),
+                target_state.vel[0], target_state.vel[1], target_state.ang_vel,
+            ],
+            dtype=np.float64,
+        )
+        dummy = np.zeros((1, 1, 3), dtype=np.uint8)
+        return self.ctrl.act(dummy, s14)
+
+
+def _draw_bar(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    frac: float,
+    color: tuple[int, int, int],
+    label: str,
+) -> None:
+    f = float(np.clip(frac, 0.0, 1.0))
+    draw.rectangle([x, y, x + w, y + h], fill=(38, 42, 50), outline=(70, 76, 88))
+    if f > 0.0:
+        draw.rectangle([x + 1, y + 1, x + 1 + int(round((w - 2) * f)), y + h - 1], fill=color)
+    draw.text((x + 4, y - 13), label, fill=(215, 220, 230))
+
+
+def compose_diagnostic_frame(
+    broadcast_frame: np.ndarray,
+    controller: WspController,
+    caption: str,
+    gt_state: np.ndarray | None = None,
+    ring_radius: float = ARENA_RADIUS,
+) -> np.ndarray:
+    """Attach a live 260 px WSP tactical telemetry panel (belief heatmap + planned path + online bars)."""
+    bh, bw, _ = broadcast_frame.shape
+    panel_w = 260
+    canvas = Image.new("RGB", (bw + panel_w, bh), (18, 20, 25))
+    canvas.paste(Image.fromarray(broadcast_frame), (0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    # Top-left caption bar on broadcast frame
+    cap_w = min(bw - 8, 12 + 6 * len(caption))
+    draw.rectangle([4, 4, 4 + cap_w, 22], fill=(0, 0, 0))
+    draw.text((8, 8), caption, fill=(255, 255, 255))
+
+    # --- Top-down tactical map (240x240 inside right panel) ---
+    map_size = 240
+    ox = bw + (panel_w - map_size) // 2
+    oy = 10
+    cx = ox + map_size // 2
+    cy = oy + map_size // 2
+    scale = (map_size * 0.43) / ring_radius
+
+    def to_px(wx: float, wy: float) -> tuple[int, int]:
+        # World +X = right, +Y = up on tactical map
+        return int(round(cx + wx * scale)), int(round(cy - wy * scale))
+
+    draw.rectangle([ox, oy, ox + map_size, oy + map_size], fill=(24, 27, 33), outline=(60, 66, 78))
+
+    # 2D Bayesian Belief Grid heatmap cells
+    grid = controller.observer.grid
+    p_max = max(float(grid.prob.max()), 1e-6)
+    cell_r = max(3, int(round(0.52 * grid.cell_size * scale)))
+    for (gx, gy), prob in zip(grid.active_xy, grid.prob):
+        inten = float(prob / p_max)
+        if inten < 0.04:
+            continue
+        px, py = to_px(float(gx), float(gy))
+        r_c = int(round(40 + 215 * inten))
+        g_c = int(round(25 + 115 * (inten ** 1.3)))
+        b_c = int(round(28 + 20 * (1.0 - inten)))
+        draw.rectangle([px - cell_r, py - cell_r, px + cell_r, py + cell_r], fill=(r_c, g_c, b_c))
+
+    # White arena circle
+    rr = int(round(ring_radius * scale))
+    draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(235, 235, 240), width=2)
+
+    # Planned trajectories (Bot A cyan, Bot B predicted yellow)
+    traj_a = controller.planner.last_traj_a
+    traj_b = controller.planner.last_traj_b
+    if len(traj_a) > 1:
+        pts_a = [to_px(float(p[0]), float(p[1])) for p in traj_a]
+        draw.line(pts_a, fill=(55, 235, 245), width=2)
+    if len(traj_b) > 1:
+        pts_b = [to_px(float(p[0]), float(p[1])) for p in traj_b]
+        draw.line(pts_b, fill=(245, 210, 75), width=2)
+
+    # Estimated states from observer
+    s = controller.observer.state
+    ax, ay, sa, ca = float(s[0]), float(s[1]), float(s[2]), float(s[3])
+    bx, by, sb, cb = float(s[7]), float(s[8]), float(s[9]), float(s[10])
+    yaw_a = math.atan2(sa, ca)
+
+    # 125-deg FoV cone for Bot A
+    pax, pay = to_px(ax, ay)
+    for sgn in (-1.0, 1.0):
+        ang = yaw_a + sgn * grid.fov_half_rad
+        fx, fy = to_px(ax + 0.65 * math.cos(ang), ay + 0.65 * math.sin(ang))
+        draw.line([(pax, pay), (fx, fy)], fill=(75, 130, 95), width=1)
+
+    # Estimated Bot A (green arrow) & Bot B (red dot + heading)
+    tip_a = to_px(ax + 0.11 * ca, ay + 0.11 * sa)
+    left_a = to_px(ax - 0.06 * ca - 0.06 * sa, ay - 0.06 * sa + 0.06 * ca)
+    right_a = to_px(ax - 0.06 * ca + 0.06 * sa, ay - 0.06 * sa - 0.06 * ca)
+    draw.polygon([tip_a, left_a, right_a], fill=(70, 225, 105), outline=(255, 255, 255))
+
+    pbx, pby = to_px(bx, by)
+    draw.ellipse([pbx - 7, pby - 7, pbx + 7, pby + 7], fill=(240, 70, 65), outline=(255, 255, 255))
+    hbx, hby = to_px(bx + 0.13 * cb, by + 0.13 * sb)
+    draw.line([(pbx, pby), (hbx, hby)], fill=(255, 235, 120), width=2)
+
+    # Optional faint GT markers when running in GT/GT-FoV (same compass frame)
+    if gt_state is not None and controller.mode != "vision":
+        gbx, gby = to_px(float(gt_state[7]), float(gt_state[8]))
+        draw.ellipse([gbx - 10, gby - 10, gbx + 10, gby + 10], outline=(255, 255, 255), width=1)
+
+    # --- Telemetry & Online Estimator Bars ---
+    diag = controller.observer.diagnostics()
+    ty = oy + map_size + 14
+    tx = bw + 14
+    bar_w = panel_w - 28
+
+    draw.text(
+        (tx, ty),
+        f"MODE: {controller.mode.upper()} | enc={controller.last_enc_ms:.1f}ms plan={controller.last_plan_ms:.1f}ms",
+        fill=(180, 235, 255),
+    )
+    ty += 26
+    _draw_bar(draw, tx, ty, bar_w, 10, diag["certainty"], (60, 200, 240), f"Belief Certainty: {diag['certainty']:.2f} (p_vis={diag['p_vis']:.2f})")
+    ty += 30
+    _draw_bar(
+        draw, tx, ty, bar_w, 10,
+        (diag["own_drive"] - 0.65) / 0.80,
+        (80, 220, 120),
+        f"Online own_drive (batt/grip): {diag['own_drive']:.2f}x",
+    )
+    ty += 30
+    _draw_bar(
+        draw, tx, ty, bar_w, 10,
+        (diag["opp_resistance"] - 0.45) / 2.55,
+        (245, 110, 75),
+        f"Online opp_resistance (m_b/m_a): {diag['opp_resistance']:.2f}x",
+    )
+    ty += 30
+    _draw_bar(
+        draw, tx, ty, bar_w, 10,
+        diag["opp_charge"],
+        (245, 195, 65),
+        f"Online opp_charge={diag['opp_charge']:.2f} steer={diag['opp_steer']:.2f}",
+    )
+    ty += 24
+    ul, ur = float(controller.last_action[0]), float(controller.last_action[1])
+    draw.text((tx, ty), f"Motor duty: L={ul:+.2f}  R={ur:+.2f}", fill=(225, 228, 235))
+    ty += 16
+    draw.text((tx, ty), f"EFE cost: {controller.planner.last_cost:+.2f}", fill=(180, 185, 195))
+
+    return np.asarray(canvas, dtype=np.uint8)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate a trained JetBot Sumo model.")
-    parser.add_argument("model_path", type=str, help="Path to a trained PPO or RecurrentPPO .zip model")
+    parser = argparse.ArgumentParser(description="Evaluate WSP-Sumo (GT or Camera-only Vision) & duel PPO v4.")
+    parser.add_argument("--mode", choices=["vision", "gt", "gt-fov"], default="gt", help="WSP observation mode")
+    parser.add_argument("--wm", type=str, default=str(DEFAULT_WM_PATH), help="Path to fitted WmParams JSON")
+    parser.add_argument("--encoder", type=str, default=str(DEFAULT_ENC_DIR / "wsp_encoder.pt"), help="Trained encoder .pt path (vision mode)")
     parser.add_argument("--stl-path", type=str, default=str(DEFAULT_STL_PATH), help="Path to JetBot_Nano.stl")
     parser.add_argument("--ramp-stl-path", type=str, default=str(DEFAULT_RAMP_STL_PATH), help="Path to front sumo ramp STL")
     parser.add_argument("--no-ramp", action="store_true", help="Disable the front sumo ramp")
@@ -28,68 +290,62 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--opponent",
         type=str,
-        default="scripted",
-        help="Opponent mode ('stationary', 'random', 'scripted', 'mixed', 'self', or path to another model .zip)",
+        default="mixed",
+        help="Opponent: 'stationary', 'random', 'scripted', 'mixed', 'self' (WSP), or path to PPO .zip",
     )
     parser.add_argument("--opponent-strength", type=float, default=0.85, help="Scripted opponent strength")
-    parser.add_argument("--img-size", type=int, default=84, help="Camera observation resolution")
-    parser.add_argument("--n-stack", type=int, default=None, help="Frame stack count (default: from the model)")
-    parser.add_argument("--no-randomize", action="store_true", help="Nominal robot and scene instead of random ones")
+    parser.add_argument("--img-width", type=int, default=128, help="Camera observation width")
+    parser.add_argument("--img-height", type=int, default=96, help="Camera observation height")
+    parser.add_argument("--cem-samples", type=int, default=128, help="Stage 1 Halton CEM sample count")
+    parser.add_argument("--lbfgs-iters", type=int, default=10, help="Stage 2 BPTT L-BFGS iterations")
+    parser.add_argument("--no-randomize", action="store_true", help="Nominal robot and scene instead of randomized")
     parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel", help="Ring-out rule")
-    parser.add_argument("--deterministic", action="store_true", help="Use deterministic policy actions")
-    parser.add_argument("--record-video", type=str, default=None, help="Output MP4 path to record bouts")
+    parser.add_argument("--record-video", type=str, default=None, help="Output MP4 path with WSP diagnostic overlay")
     parser.add_argument("--human", action="store_true", help="Open live interactive MuJoCo viewer")
     parser.add_argument("--seed", type=int, default=100, help="Evaluation seed")
-    parser.add_argument("--device", type=str, default="auto", help="PyTorch device")
-    parser.add_argument("--max-steps", type=int, default=300, help="Control steps per bout (20 per second)")
-    parser.add_argument("--label", type=str, default=None, help="Text drawn in the top left corner of the video")
+    parser.add_argument("--device", type=str, default="cpu", help="PyTorch device for encoder / PPO opponent")
+    parser.add_argument("--max-steps", type=int, default=300, help="Control steps per bout (20 Hz)")
+    parser.add_argument("--label", type=str, default=None, help="Optional caption prefix")
     return parser.parse_args()
-
-
-def _caption(frame: np.ndarray, text: str) -> np.ndarray:
-    im = Image.fromarray(frame)
-    draw = ImageDraw.Draw(im)
-    w = 8 + 6 * len(text)
-    draw.rectangle([4, 4, 4 + w, 22], fill=(0, 0, 0))
-    draw.text((8, 8), text, fill=(255, 255, 255))
-    return np.asarray(im)
-
-
-def _prepare_model_obs(frames: deque[np.ndarray], expected_shape: tuple[int, ...]) -> np.ndarray:
-    stacked = np.concatenate(list(frames), axis=-1) if len(frames) > 1 else frames[0]
-    if len(expected_shape) == 3 and expected_shape[0] == stacked.shape[2] and expected_shape[1] == stacked.shape[0]:
-        return np.transpose(stacked, (2, 0, 1))
-    return stacked
 
 
 def main() -> None:
     args = parse_args()
-    model = load_policy(args.model_path, device=args.device)
-    recurrent = hasattr(model.policy, "lstm_actor")
-    expected_shape = tuple(model.observation_space.shape)
+    wm_path = Path(args.wm)
+    wm_params = WmParams.load(wm_path) if wm_path.exists() else WmParams()
+    planner_cfg = PlannerConfig(cem_samples=args.cem_samples, lbfgs_iters=args.lbfgs_iters)
 
-    # Infer n_stack from model observation space if possible
-    channels = expected_shape[0] if expected_shape[0] < expected_shape[1] else expected_shape[-1]
-    inferred_stack = max(1, channels // 3)
-    n_stack = args.n_stack or inferred_stack
-
-    render_mode = "human" if args.human else ("rgb_array" if args.record_video else None)
+    encoder = load_encoder(args.encoder, device=args.device) if args.mode == "vision" else None
+    controller = WspController(
+        wm_params=wm_params,
+        mode=args.mode,
+        encoder=encoder,
+        planner_cfg=planner_cfg,
+        device=args.device,
+    )
 
     opp_controller = None
-    opp_mode = "scripted"
+    opp_mode = "mixed"
     if args.opponent == "self":
-        opp_controller = PolicyOpponent(model, n_stack=n_stack, deterministic=args.deterministic)
+        opp_ctrl = WspController(
+            wm_params=wm_params,
+            mode=args.mode,
+            encoder=encoder,
+            planner_cfg=planner_cfg,
+            device=args.device,
+        )
+        opp_controller = WspOpponent(opp_ctrl)
     elif Path(args.opponent).exists():
-        opp_model = load_policy(args.opponent, device=args.device)
-        opp_controller = PolicyOpponent(opp_model, n_stack=n_stack, deterministic=args.deterministic)
+        opp_controller = load_ppo_baseline(args.opponent, deterministic=True, device=args.device)
     else:
         opp_mode = args.opponent
 
+    render_mode = "human" if args.human else ("rgb_array" if args.record_video else None)
     env = JetBotSumoEnv(
         stl_path=args.stl_path,
         ramp_stl_path=None if args.no_ramp else args.ramp_stl_path,
-        img_width=args.img_size,
-        img_height=args.img_size,
+        img_width=args.img_width,
+        img_height=args.img_height,
         opponent_mode=opp_mode,
         opponent_strength=args.opponent_strength,
         opponent_controller=opp_controller,
@@ -100,79 +356,72 @@ def main() -> None:
     )
 
     wins = losses = draws = timeouts = 0
-    rewards: list[float] = []
     lengths: list[int] = []
+    plan_ms: list[float] = []
+    enc_ms: list[float] = []
     frames_out: list[np.ndarray] = []
 
-    for ep in range(args.episodes):
-        obs, info = env.reset(seed=args.seed + ep)
-        frame_buf: deque[np.ndarray] = deque([obs] * n_stack, maxlen=n_stack)
-        lstm_state = None
-        episode_start = np.ones((1,), dtype=bool)
+    try:
+        for ep in range(args.episodes):
+            obs, info = env.reset(seed=args.seed + ep)
+            controller.reset()
+            opp_label = Path(args.opponent).name if Path(args.opponent).exists() else args.opponent
+            caption = (
+                f"{args.label + ' | ' if args.label else ''}"
+                f"WSP({args.mode}) ep {ep + 1}/{args.episodes} vs {opp_label} ({info.get('opponent_type')})"
+            )
 
-        caption = f"{args.label + ' | ' if args.label else ''}episode {ep + 1}/{args.episodes} vs {args.opponent} " \
-                  f"({info.get('opponent_type')})"
-        if args.record_video:
-            frame = env.render()
-            if frame is not None:
-                frames_out.append(_caption(frame, caption))
+            steps = 0
+            done = False
+            while not done:
+                act = controller.act(obs, info.get("wsp_state"))
+                plan_ms.append(controller.last_plan_ms)
+                enc_ms.append(controller.last_enc_ms)
+                if args.record_video:
+                    frame = env.render()
+                    if frame is not None:
+                        frames_out.append(compose_diagnostic_frame(frame, controller, caption, info.get("wsp_state"), env.ring_radius))
 
-        ep_reward = 0.0
-        steps = 0
-        done = False
+                obs, _, term, trunc, info = env.step(act)
+                steps += 1
+                done = term or trunc
 
-        while not done:
-            model_obs = _prepare_model_obs(frame_buf, expected_shape)
-            if recurrent:
-                action, lstm_state = model.predict(model_obs, state=lstm_state, episode_start=episode_start,
-                                                   deterministic=args.deterministic)
-                episode_start = np.zeros((1,), dtype=bool)
-            else:
-                action, _ = model.predict(model_obs, deterministic=args.deterministic)
-            obs, r, terminated, truncated, info = env.step(action)
-            frame_buf.append(obs)
-            ep_reward += r
-            steps += 1
-            done = terminated or truncated
-
+            outcome = info.get("outcome", "unknown")
             if args.record_video:
                 frame = env.render()
                 if frame is not None:
-                    frames_out.append(_caption(frame, caption))
+                    final_f = compose_diagnostic_frame(frame, controller, f"{caption}: {outcome.upper()}", info.get("wsp_state"), env.ring_radius)
+                    frames_out.extend([final_f] * 20)
 
-        outcome = info.get("outcome", "unknown")
-        if args.record_video and frames_out:     # hold the last frame for a second, with the result
-            frames_out.extend([_caption(frames_out[-1], f"{caption}: {outcome}")] * 20)
-        if outcome == "win":
-            wins += 1
-        elif outcome == "loss":
-            losses += 1
-        elif outcome == "draw":
-            draws += 1
-        else:
-            timeouts += 1
-
-        rewards.append(ep_reward)
-        lengths.append(steps)
-        print(f"Episode {ep + 1:2d}/{args.episodes}: outcome={outcome:7s} steps={steps:3d} reward={ep_reward:+6.2f} "
-              f"opponent={info.get('opponent_type')}")
-
-    env.close()
+            wins += outcome == "win"
+            losses += outcome == "loss"
+            draws += outcome == "draw"
+            timeouts += outcome == "timeout"
+            lengths.append(steps)
+            diag = controller.observer.diagnostics()
+            print(
+                f"Episode {ep + 1:2d}/{args.episodes}: outcome={outcome:7s} steps={steps:3d} "
+                f"opp={info.get('opponent_type'):10s} | res={diag['opp_resistance']:.2f}x "
+                f"chg={diag['opp_charge']:.2f} drv={diag['own_drive']:.2f}x"
+            )
+    finally:
+        env.close()
 
     n = max(1, args.episodes)
-    print("\n--- Evaluation Summary ---")
+    print("\n--- WSP Evaluation Summary ---")
+    print(f"Mode:     WSP ({args.mode}) vs {args.opponent}")
     print(f"Wins:     {wins}/{n} ({100.0 * wins / n:.1f}%)")
     print(f"Losses:   {losses}/{n} ({100.0 * losses / n:.1f}%)")
     print(f"Draws:    {draws}/{n} ({100.0 * draws / n:.1f}%)")
     print(f"Timeouts: {timeouts}/{n} ({100.0 * timeouts / n:.1f}%)")
-    print(f"Mean reward: {np.mean(rewards):+.2f} +/- {np.std(rewards):.2f}")
     print(f"Mean length: {np.mean(lengths):.1f} steps")
+    print(f"Runtime:  enc={np.mean(enc_ms):.2f} ms + plan={np.mean(plan_ms):.2f} ms = {np.mean(enc_ms) + np.mean(plan_ms):.2f} ms/step")
 
     if args.record_video and frames_out:
         out_path = Path(args.record_video)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         imageio.mimsave(str(out_path), frames_out, fps=20)
-        print(f"Saved evaluation video ({len(frames_out)} frames) to: {out_path}")
+        print(f"Saved diagnostic video ({len(frames_out)} frames) to: {out_path}")
 
 
 if __name__ == "__main__":

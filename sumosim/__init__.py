@@ -12,10 +12,11 @@ from sumosim.env import JetBotSumoEnv
 from sumosim.opponents import (
     BotState,
     MixedOpponent,
-    PolicyOpponent,
+    PpoBaselineOpponent,
     RandomOpponent,
     ScriptedSumoOpponent,
     StationaryOpponent,
+    load_ppo_baseline,
 )
 
 gym.register(
@@ -31,5 +32,6 @@ __all__ = [
     "StationaryOpponent",
     "RandomOpponent",
     "ScriptedSumoOpponent",
-    "PolicyOpponent",
+    "PpoBaselineOpponent",
+    "load_ppo_baseline",
 ]

@@ -1,21 +1,24 @@
 [project]
 name = "sumosim"
 version = "0.1.0"
-description = "JetBot Sumo Wrestling Gymnasium environment with camera observations and PPO training"
+description = "JetBot Sumo Wrestling simulator and World-Space Planning (WSP) stack"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "gymnasium>=1.0.0",
     "mujoco>=3.2.0",
     "numpy>=1.26.0",
-    "stable-baselines3>=2.4.0",
     "torch>=2.4.0",
     "pillow>=10.0.0",
     "imageio>=2.34.0",
     "imageio-ffmpeg>=0.5.1",
     "trimesh>=4.4.0",
-    "tensorboard>=2.17.0",
     "pytest>=8.0.0",
-    "sb3-contrib>=2.4.0",
+]
+
+[project.optional-dependencies]
+export = [
+    "onnx>=1.16.0",
+    "onnxscript>=0.1.0",
 ]
 
 [build-system]
@@ -26,6 +29,7 @@ build-backend = "hatchling.build"
 packages = ["sumosim"]
 
 [project.scripts]
-sumosim-train = "sumosim.train:main"
+sumosim-sysid = "sumosim.wsp_wm:main"
+sumosim-train = "sumosim.wsp_encoder:main"
 sumosim-eval = "sumosim.evaluate:main"
 sumosim-room = "sumosim.room:main"
