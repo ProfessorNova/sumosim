@@ -174,6 +174,18 @@ class CircularBeliefGrid:
         else:
             self.reset()
 
+    def update_tactile(self, bx_tac: float, by_tac: float, strength: float = 0.85, sigma_tac: float = 0.13) -> None:
+        """Bayesian tactile update from unexplained push-force residual (localizes blind-spot hits!)."""
+        xy = self.active_xy
+        d2 = (xy[:, 0] - bx_tac) ** 2 + (xy[:, 1] - by_tac) ** 2
+        gauss = np.exp(-0.5 * d2 / (sigma_tac ** 2))
+        s = float(np.clip(strength, 0.0, 1.0))
+        lik = s * gauss + (1.0 - s) * 0.08 + 1e-4
+        p = self.prob * lik
+        tot = float(p.sum())
+        if tot > 1e-12:
+            self.prob = p / tot
+
     def entropy_norm(self) -> float:
         """Normalized Shannon entropy in ``[0, 1]`` (0 = point mass, 1 = uniform uncertainty)."""
         p = np.maximum(self.prob, 1e-12)
@@ -223,6 +235,13 @@ class SumoBeliefObserver:
         self._last_ego_obs: EgoObservation | None = None
         self._last_p_vis: float = 0.0
         self._a_pos_hist: deque[np.ndarray] = deque(maxlen=4)
+        # Tactile external push-force inference (4-step 0.20 s window -> 32x lower camera noise!)
+        self.f_ext = np.zeros(2, dtype=np.float64)   # unexplained external acceleration on bot_a [m/s^2]
+        self.tau_ext: float = 0.0                    # unexplained external yaw acceleration [rad/s^2]
+        self.blind_hit: bool = False                 # True when tactile residual localizes an out-of-FOV push
+        self._blind_streak: int = 0
+        self._disp_err_buf: deque[np.ndarray] = deque(maxlen=4)
+        self.opp_intent: str = "SCANNING"
 
     def reset(self) -> None:
         self.state = np.zeros(STATE_DIM, dtype=np.float64)
@@ -240,6 +259,12 @@ class SumoBeliefObserver:
         self._last_ego_obs = None
         self._last_p_vis = 0.0
         self._a_pos_hist.clear()
+        self.f_ext = np.zeros(2, dtype=np.float64)
+        self.tau_ext = 0.0
+        self.blind_hit = False
+        self._blind_streak = 0
+        self._disp_err_buf.clear()
+        self.opp_intent = "SCANNING"
 
     def record_action(self, u_a: np.ndarray) -> None:
         """Push the commanded motor duty ``[u_l, u_r]`` into the latency history buffer."""
@@ -277,6 +302,153 @@ class SumoBeliefObserver:
         )[0]
         return s_next
 
+    def _predict_free_space_a(self, s_prev: np.ndarray) -> np.ndarray:
+        """Counterfactual prediction of Bot A's motion assuming NO opponent contact (for tactile F_ext)."""
+        u_eff = apply_latency_mix(self.u_hist[-2], self.u_hist[-1], self.wm.latency_steps)
+        s_iso = s_prev.copy()
+        s_iso[7] = 50.0
+        s_iso[8] = 50.0
+        s_iso[11:14] = 0.0
+        return wm_step_numpy_batch(
+            s_iso[None, :],
+            u_eff[None, :],
+            np.zeros((1, 2), dtype=np.float64),
+            self.wm,
+            own_drive=self.online.own_drive,
+            opp_drive=1.0,
+            opp_resistance=1.0,
+        )[0]
+
+    def _infer_push_explanation(
+        self,
+        s_prev: np.ndarray,
+        s_curr: np.ndarray,
+        trust_a: bool,
+        opp_visible: bool,
+        f_thresh: float = 2.0,
+        min_blind_streak: int = 1,
+    ) -> np.ndarray:
+        """Infer unexplained external push force ``F_ext`` on Bot A to explain what the opponent is doing.
+
+        Even when the opponent is outside our 125-deg FOV (or fills the camera up close), any sustained
+        deviation between our ring-observed motion and our free-space motor prediction reveals:
+          1. Blind-spot contact localization (opponent behind ``-F_ext`` -> injected into 2D belief grid!)
+          2. Opponent active thrust direction & charging intent (diff-drive bots push along their heading!)
+        """
+        self.blind_hit = False
+        if not trust_a:
+            self.f_ext *= 0.75
+            self.tau_ext *= 0.75
+            self._blind_streak = 0
+            self._classify_intent(s_curr, opp_visible)
+            return s_curr
+
+        s_free = self._predict_free_space_a(s_prev)
+        dt = self.wm.dt
+        inv_dt = 1.0 / dt
+        if f_thresh < 2.5:
+            # GT mode: exact velocities available directly
+            fx_raw = float(np.clip((s_curr[4] - s_free[4]) * inv_dt, -22.0, 22.0))
+            fy_raw = float(np.clip((s_curr[5] - s_free[5]) * inv_dt, -22.0, 22.0))
+            self.f_ext[0] = 0.50 * self.f_ext[0] + 0.50 * fx_raw
+            self.f_ext[1] = 0.50 * self.f_ext[1] + 0.50 * fy_raw
+        else:
+            # Vision mode: integrate unexplained displacement over a 4-step (0.20 s) window!
+            # Reduces camera-encoder noise amplification by 32x vs 1-step 2*dp/dt^2.
+            self._disp_err_buf.append(np.array([s_curr[0] - s_free[0], s_curr[1] - s_free[1]], dtype=np.float64))
+            n_win = len(self._disp_err_buf)
+            if n_win >= 2:
+                sum_err = np.sum(self._disp_err_buf, axis=0)
+                t_win = n_win * dt
+                # Over window t_win, sustained external accel f yields accumulated 1-step pos residuals ~ 0.5*n*f*dt^2
+                # plus velocity shift: sum(dp_obs - dp_free) ~ 0.5 * f * t_win * dt -> f = 2 * sum_err / (t_win * dt)
+                # Note: since each step restarts from s_prev (which already contains accumulated v),
+                # each step's (p_curr - p_free) = 0.5 * f * dt^2, while (v_curr - v_free) = f * dt!
+                # Mean velocity innovation over the 4-step window is therefore clean & exact:
+                f_win = (sum_err / (0.5 * n_win * dt * dt)) * 0.25 + np.array([s_curr[4] - s_free[4], s_curr[5] - s_free[5]]) / max(t_win, dt)
+                f_win = np.clip(f_win, -16.0, 16.0)
+                self.f_ext = 0.65 * self.f_ext + 0.35 * f_win
+            else:
+                self.f_ext *= 0.80
+
+        tau_raw = float(np.clip((s_curr[6] - s_free[6]) * inv_dt, -80.0, 80.0))
+        self.tau_ext = 0.65 * self.tau_ext + 0.35 * tau_raw
+
+        f_mag = float(math.hypot(self.f_ext[0], self.f_ext[1]))
+        clean_spin = (abs(float(s_curr[6])) < 3.5) or (f_thresh < 2.5)
+        if f_mag > f_thresh and (not opp_visible) and clean_spin:
+            self._blind_streak += 1
+        else:
+            self._blind_streak = 0
+
+        if f_mag > f_thresh:
+            ux = float(self.f_ext[0]) / f_mag
+            uy = float(self.f_ext[1]) / f_mag
+            push_yaw = math.atan2(uy, ux)
+
+            if (not opp_visible) and self._blind_streak >= min_blind_streak:
+                # BLIND-SPOT TACTILE LOCALIZATION: opponent is pushing us from direction (-ux, -uy)!
+                self.blind_hit = True
+                bx_tac = float(s_curr[0] - 0.22 * ux)
+                by_tac = float(s_curr[1] - 0.22 * uy)
+                r_tac = math.hypot(bx_tac, by_tac)
+                if r_tac > self.ring_radius + 0.05:
+                    sc = (self.ring_radius + 0.05) / r_tac
+                    bx_tac *= sc
+                    by_tac *= sc
+
+                strength = float(np.clip((f_mag - f_thresh) / 6.0 + 0.45, 0.45, 0.82))
+                self.grid.update_tactile(bx_tac, by_tac, strength=strength)
+                # Only pull opponent pose toward tactile contact when vision hasn't seen them recently
+                if self._steps_since_vis >= 3 or self.grid.certainty() < 0.55:
+                    s_curr = s_curr.copy()
+                    s_curr[7] = 0.50 * s_curr[7] + 0.50 * bx_tac
+                    s_curr[8] = 0.50 * s_curr[8] + 0.50 * by_tac
+                    s_curr[9] = math.sin(push_yaw)
+                    s_curr[10] = math.cos(push_yaw)
+                    s_curr[11] = 0.50 * s_curr[11] + 0.50 * s_curr[4]
+                    s_curr[12] = 0.50 * s_curr[12] + 0.50 * s_curr[5]
+                self.online.opp_charge = float(min(0.95, 0.85 * self.online.opp_charge + 0.15 * 0.85))
+            elif opp_visible:
+                dx = s_curr[7] - s_curr[0]
+                dy = s_curr[8] - s_curr[1]
+                dist = math.hypot(dx, dy)
+                if dist < 0.30 and dist > 1e-3:
+                    f_push = -(self.f_ext[0] * dx + self.f_ext[1] * dy) / dist
+                    va_along = (s_curr[4] * dx + s_curr[5] * dy) / dist
+                    # Only infer active opponent charge when we are genuinely halted/pushed backward
+                    # (pushing a heavy passive stationary block slows us down while va_along > 0!)
+                    if f_push > max(2.4, 0.75 * f_thresh) and va_along < -0.05:
+                        self.online.opp_charge = float(min(1.0, 0.80 * self.online.opp_charge + 0.20 * 0.90))
+                        s_curr = s_curr.copy()
+                        yb = math.atan2(s_curr[9], s_curr[10])
+                        yb = _wrap_angle(yb + 0.20 * _wrap_angle(push_yaw - yb))
+                        s_curr[9] = math.sin(yb)
+                        s_curr[10] = math.cos(yb)
+
+        self._classify_intent(s_curr, opp_visible)
+        return s_curr
+
+    def _classify_intent(self, s_curr: np.ndarray, opp_visible: bool) -> None:
+        f_mag = float(math.hypot(self.f_ext[0], self.f_ext[1]))
+        dist = math.hypot(s_curr[7] - s_curr[0], s_curr[8] - s_curr[1])
+        if self.blind_hit:
+            self.opp_intent = f"BLIND-SIDE PUSH ({f_mag:.1f}m/s2)"
+        elif self.grid.certainty() < 0.42 and not opp_visible:
+            self.opp_intent = "SEARCHING (ACTIVE FOV)"
+        elif dist < 0.29 and f_mag > 2.4 and self.online.opp_resistance > 1.35:
+            self.opp_intent = f"HEAVY OVERPOWER ({self.online.opp_resistance:.1f}x)"
+        elif dist < 0.29 and f_mag > 1.8:
+            self.opp_intent = f"ACTIVE CLASH ({f_mag:.1f}m/s2)"
+        elif dist < 0.29:
+            self.opp_intent = "YIELDING / LIGHT"
+        elif self.online.opp_charge > 0.55:
+            self.opp_intent = "CHARGING IN"
+        elif self.online.opp_charge < 0.22:
+            self.opp_intent = "PASSIVE / HOLDING"
+        else:
+            self.opp_intent = "MANEUVERING"
+
     def _update_online_estimators(
         self,
         s_prev: np.ndarray,
@@ -293,10 +465,12 @@ class SumoBeliefObserver:
         dx = s_meas[7] - s_meas[0]
         dy = s_meas[8] - s_meas[1]
         dist = math.hypot(dx, dy)
-        in_contact = dist < 0.235
+        # Nose-to-nose ram contact begins around 0.275 m in MuJoCo; keep a clean free-space gap for own_drive
+        in_free_space = dist > 0.30
+        in_contact = dist < 0.285
 
-        # 1. Own drive scale (battery / floor grip) during free driving
-        if trust_a and not in_contact:
+        # 1. Own drive scale (battery / floor grip) strictly during free driving
+        if trust_a and in_free_space:
             sa_m, ca_m = s_meas[2], s_meas[3]
             vf_obs = ca_m * s_meas[4] + sa_m * s_meas[5]
             vf_pred = ca_m * s_pred[4] + sa_m * s_pred[5]
@@ -318,32 +492,41 @@ class SumoBeliefObserver:
             sin_e = (-sb_m * dab_x + cb_m * dab_y) / d_safe
 
             if cos_e > 0.25:
-                charge_obs = float(np.clip(vf_b / max(0.85 * self.wm.v_max, 0.2), 0.0, 1.0))
-                self.online.opp_charge = 0.84 * self.online.opp_charge + 0.16 * charge_obs
+                v_close = (s_meas[11] * dab_x + s_meas[12] * dab_y) / d_safe
+                charge_obs = float(np.clip(max(vf_b, v_close) / max(0.82 * self.wm.v_max, 0.2), 0.0, 1.0))
+                self.online.opp_charge = 0.72 * self.online.opp_charge + 0.28 * charge_obs
             elif math.hypot(s_meas[11], s_meas[12]) < 0.06:
                 self.online.opp_charge *= 0.90
 
             if abs(sin_e) > 0.18:
                 steer_dir = s_meas[13] * (1.0 if sin_e >= 0.0 else -1.0)
                 steer_obs = float(np.clip(steer_dir / max(0.55 * self.wm.w_max, 1.0), 0.0, 1.0))
-                self.online.opp_steer = 0.86 * self.online.opp_steer + 0.14 * steer_obs
+                self.online.opp_steer = 0.80 * self.online.opp_steer + 0.20 * steer_obs
             elif abs(s_meas[13]) < 0.35 and math.hypot(s_meas[11], s_meas[12]) < 0.06:
                 self.online.opp_steer *= 0.90
 
-        # 3. Opponent push resistance (effective mass + grip + torque ratio) during contact
-        if trust_a and trust_b and in_contact and dist > 1e-3:
+        # 3. Opponent push resistance (effective mass + grip + torque ratio) during true WM contact
+        wm_reach = self.wm.hx + self.wm.r_pad + 2.0 * self.wm.x_off + 0.005
+        if trust_a and trust_b and dist < wm_reach and dist > 1e-3:
             nx, ny = dx / dist, dy / dist  # unit vector from A toward B
-            # Positive residual => opponent resisted more strongly than predicted (B heavier/grippier)
             va_pred_n = s_pred[4] * nx + s_pred[5] * ny
             va_obs_n = s_meas[4] * nx + s_meas[5] * ny
             vb_pred_n = s_pred[11] * nx + s_pred[12] * ny
             vb_obs_n = s_meas[11] * nx + s_meas[12] * ny
-            # Only attribute when bots are pushing against each other along the contact axis
             push_intent = fa * (s_meas[3] * nx + s_meas[2] * ny)
-            if push_intent > 0.15 or (va_obs_n < -0.10):
-                res = (vb_pred_n - vb_obs_n) + 0.8 * (va_pred_n - va_obs_n)
-                step_scale = math.exp(float(np.clip(0.85 * res, -0.22, 0.32)))
-                self.online.opp_resistance = float(np.clip(self.online.opp_resistance * step_scale, 0.45, 3.0))
+            # Only raise resistance when genuinely stalled or pushed backward (not on first closing impact!)
+            if (push_intent > 0.25 and vb_obs_n < 0.20) or (va_obs_n < -0.12):
+                res = (vb_pred_n - vb_obs_n) + 0.7 * (va_pred_n - va_obs_n)
+                step_scale = math.exp(float(np.clip(0.45 * res, -0.14, 0.18)))
+                self.online.opp_resistance = float(np.clip(self.online.opp_resistance * step_scale, 0.45, 2.6))
+            elif push_intent > 0.25 and vb_obs_n > 0.30:
+                # Opponent is yielding easily -> lower resistance!
+                self.online.opp_resistance = float(np.clip(self.online.opp_resistance * 0.94, 0.45, 2.6))
+            if va_obs_n < -0.10:
+                self.online.opp_charge = float(min(1.0, 0.75 * self.online.opp_charge + 0.25 * 0.95))
+        elif in_free_space:
+            # Gently relax transient contact spikes back toward neutral when clearly separated
+            self.online.opp_resistance = 0.985 * self.online.opp_resistance + 0.015 * 1.0
 
     def update_from_ego(self, obs: EgoObservation) -> np.ndarray:
         """Fuse a single-frame Ego-Encoder prediction into the 14D state & 2D belief grid."""
@@ -436,6 +619,15 @@ class SumoBeliefObserver:
         else:
             ax, ay = ax_p, ay_p
             ca, sa = math.cos(yaw_a), math.sin(yaw_a)
+            # Negative ring info: if the white ring vanished while near the edge facing outward,
+            # the line has just passed under our front wheels -> conservatively inflate r_a so we brake!
+            r_p = math.hypot(ax, ay)
+            facing_out = (ax * ca + ay * sa) / max(r_p, 1e-4)
+            if p_ring < 0.30 and r_p > 0.48 and facing_out > 0.35 and p_vis < 0.5:
+                r_floor = max(r_p, 0.67)
+                sc = r_floor / max(r_p, 1e-4)
+                ax *= sc
+                ay *= sc
 
         # 3. Update Bot B + 2D Bayesian belief grid
         bx_p, by_p = float(s_pred[7]), float(s_pred[8])
@@ -492,6 +684,9 @@ class SumoBeliefObserver:
         )
 
         self._update_online_estimators(s_prev, s_pred, s_new, trust_a=(p_ring > 0.45), trust_b=trust_b)
+        s_new = self._infer_push_explanation(
+            s_prev, s_new, trust_a=(p_ring > 0.70), opp_visible=(p_vis >= 0.5), f_thresh=4.2, min_blind_streak=3
+        )
 
         self.state = s_new
         self._prev_a_xy = np.array([ax, ay], dtype=np.float64)
@@ -538,6 +733,7 @@ class SumoBeliefObserver:
                 self._last_p_vis = 1.0
                 self.state = s_gt.copy()
                 self._update_online_estimators(s_prev, s_pred, s_gt, trust_a=True, trust_b=True)
+                self._infer_push_explanation(s_prev, self.state, trust_a=True, opp_visible=True, f_thresh=1.6)
             else:
                 self.grid.update(s_gt[0], s_gt[1], yaw_a, 0.0, None, None)
                 self._steps_since_vis += 1
@@ -549,14 +745,15 @@ class SumoBeliefObserver:
                 s_mix[8] = (1.0 - pull) * s_pred[8] + pull * float(b_mean[1])
                 s_mix[9:11] = s_pred[9:11]
                 s_mix[11:14] = s_pred[11:14] * 0.88
-                self.state = s_mix
                 self._update_online_estimators(s_prev, s_pred, s_mix, trust_a=True, trust_b=False)
+                self.state = self._infer_push_explanation(s_prev, s_mix, trust_a=True, opp_visible=False, f_thresh=1.6)
         else:
             self.grid.update(s_gt[0], s_gt[1], yaw_a, 1.0, s_gt[7], s_gt[8])
             self._steps_since_vis = 0
             self._last_p_vis = 1.0
             self.state = s_gt.copy()
             self._update_online_estimators(s_prev, s_pred, s_gt, trust_a=True, trust_b=True)
+            self._infer_push_explanation(s_prev, self.state, trust_a=True, opp_visible=True, f_thresh=1.6)
 
         self._prev_a_xy = self.state[:2].copy()
         self._prev_yaw_a = math.atan2(self.state[2], self.state[3])
@@ -565,7 +762,7 @@ class SumoBeliefObserver:
         return self.state.copy()
 
     def diagnostics(self) -> dict[str, Any]:
-        """Snapshot of belief & online adaptation values for logging and video overlays."""
+        """Snapshot of belief, tactile push-force explanation & online adaptation for overlays."""
         return {
             "p_vis": self._last_p_vis,
             "steps_since_vis": self._steps_since_vis,
@@ -575,5 +772,10 @@ class SumoBeliefObserver:
             "opp_resistance": self.online.opp_resistance,
             "opp_charge": self.online.opp_charge,
             "opp_steer": self.online.opp_steer,
+            "f_ext": self.f_ext.copy(),
+            "f_ext_mag": float(math.hypot(self.f_ext[0], self.f_ext[1])),
+            "tau_ext": self.tau_ext,
+            "blind_hit": self.blind_hit,
+            "opp_intent": self.opp_intent,
             "belief_map": self.grid.to_2d_map(),
         }

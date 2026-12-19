@@ -45,42 +45,49 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "v_max": (0.85, 1.45),
     "w_max": (11.0, 21.0),
     "k_fwd": (3.0, 30.0),
-    "k_lat": (4.0, 60.0),
+    "k_lat": (4.0, 45.0),
     "k_yaw": (2.5, 25.0),
+    "a_fwd_max": (5.0, 13.0),    # longitudinal drive/braking traction saturation [m/s^2]
+    "a_lat_max": (2.5, 8.5),     # lateral glossy-floor tire scrub saturation [m/s^2]
+    "w_acc_max": (35.0, 130.0),  # rotational tire-torque saturation [rad/s^2]
     "a_coul": (0.0, 2.0),
-    "hx": (0.060, 0.130),
-    "hy": (0.040, 0.090),
-    "x_off": (0.005, 0.045),
-    "r_pad": (0.055, 0.125),
-    "c_sdf": (40.0, 180.0),
-    "k_pen": (40.0, 1200.0),
-    "k_imp": (0.0, 60.0),
-    "mu_col": (0.0, 1.2),
-    "k_tau_a": (0.0, 140.0),
-    "k_tau_b": (0.0, 140.0),
+    # Physical STL contact envelope bounds (MuJoCo measured: nose-nose=0.275m, nose-side=0.203m)
+    "hx": (0.095, 0.118),
+    "hy": (0.060, 0.078),
+    "x_off": (0.026, 0.042),
+    "r_pad": (0.072, 0.098),
+    "c_sdf": (55.0, 115.0),      # keep smooth gradient width (>= 1.5 cm) for clean L-BFGS contact BPTT
+    "k_pen": (100.0, 420.0),
+    "k_imp": (5.0, 28.0),
+    "mu_col": (0.0, 0.8),
+    "k_tau_a": (20.0, 85.0),
+    "k_tau_b": (20.0, 85.0),
 }
 
 
 @dataclass(frozen=True)
 class WmParams:
-    """Clamped physical scalar parameters of the 14D Sumo world model (SysID-fitted nominal defaults)."""
+    """Clamped physical scalar parameters of the 14D Sumo world model (SysID-fitted WM v4 defaults)."""
 
-    v_max: float = 1.037
-    w_max: float = 14.77
-    k_fwd: float = 9.30
-    k_lat: float = 31.38
-    k_yaw: float = 5.78
-    a_coul: float = 0.0
-    hx: float = 0.104
-    hy: float = 0.068
-    x_off: float = 0.043
-    r_pad: float = 0.075
-    c_sdf: float = 128.7
-    k_pen: float = 252.4
-    k_imp: float = 15.45
-    mu_col: float = 0.0
-    k_tau_a: float = 132.0
-    k_tau_b: float = 127.3
+    v_max: float = 1.07
+    w_max: float = 15.1
+    k_fwd: float = 10.2
+    k_lat: float = 38.0
+    k_yaw: float = 7.7
+    a_fwd_max: float = 6.0
+    a_lat_max: float = 4.5
+    w_acc_max: float = 49.0
+    a_coul: float = 0.05
+    hx: float = 0.103
+    hy: float = 0.072
+    x_off: float = 0.035
+    r_pad: float = 0.078
+    c_sdf: float = 105.0
+    k_pen: float = 290.0
+    k_imp: float = 22.0
+    mu_col: float = 0.20
+    k_tau_a: float = 75.0
+    k_tau_b: float = 75.0
     latency_steps: float = 1.6  # nominal 80 ms / 50 ms
     n_sub: int = 2
     dt: float = DT_STEP
@@ -187,6 +194,9 @@ class SumoWorldModel(nn.Module):
         self.k_fwd = nn.Parameter(torch.tensor(float(p.k_fwd)))
         self.k_lat = nn.Parameter(torch.tensor(float(p.k_lat)))
         self.k_yaw = nn.Parameter(torch.tensor(float(p.k_yaw)))
+        self.a_fwd_max = nn.Parameter(torch.tensor(float(p.a_fwd_max)))
+        self.a_lat_max = nn.Parameter(torch.tensor(float(p.a_lat_max)))
+        self.w_acc_max = nn.Parameter(torch.tensor(float(p.w_acc_max)))
         self.a_coul = nn.Parameter(torch.tensor(float(p.a_coul)))
         self.hx = nn.Parameter(torch.tensor(float(p.hx)))
         self.hy = nn.Parameter(torch.tensor(float(p.hy)))
@@ -225,6 +235,9 @@ class SumoWorldModel(nn.Module):
         k_fwd = _clamp_t(self.k_fwd, "k_fwd")
         k_lat = _clamp_t(self.k_lat, "k_lat")
         k_yaw = _clamp_t(self.k_yaw, "k_yaw")
+        a_fwd_max = _clamp_t(self.a_fwd_max, "a_fwd_max")
+        a_lat_max = _clamp_t(self.a_lat_max, "a_lat_max")
+        w_acc_max = _clamp_t(self.w_acc_max, "w_acc_max")
         a_coul = _clamp_t(self.a_coul, "a_coul")
         hx = _clamp_t(self.hx, "hx")
         hy = _clamp_t(self.hy, "hy")
@@ -248,25 +261,25 @@ class SumoWorldModel(nn.Module):
         w_b = 2.0 / (1.0 + opp_resistance)
 
         for _ in range(nsub):
-            # --- Bot A non-holonomic drive + floor friction ---
+            # --- Bot A anisotropic traction-saturated drive + floor drag ---
             vf_a = ca * avx + sa * avy
             vl_a = -sa * avx + ca * avy
-            af_a = k_fwd * (own_drive * v_max * fa - vf_a)
-            al_a = -k_lat * vl_a
+            af_a = a_fwd_max * torch.tanh(k_fwd * (own_drive * v_max * fa - vf_a) / a_fwd_max)
+            al_a = -a_lat_max * torch.tanh((k_lat * vl_a) / a_lat_max)
             spd_a = torch.sqrt(avx * avx + avy * avy + 1e-4)
             dd_ax = ca * af_a - sa * al_a - a_coul * avx / spd_a
             dd_ay = sa * af_a + ca * al_a - a_coul * avy / spd_a
-            dd_wa = k_yaw * (own_drive * w_max * ta - ava)
+            dd_wa = w_acc_max * torch.tanh(k_yaw * (own_drive * w_max * ta - ava) / w_acc_max)
 
-            # --- Bot B non-holonomic drive + floor friction ---
+            # --- Bot B anisotropic traction-saturated drive + floor drag ---
             vf_b = cb * bvx + sb * bvy
             vl_b = -sb * bvx + cb * bvy
-            af_b = k_fwd * (opp_drive * v_max * fb - vf_b)
-            al_b = -k_lat * vl_b
+            af_b = a_fwd_max * torch.tanh(k_fwd * (opp_drive * v_max * fb - vf_b) / a_fwd_max)
+            al_b = -a_lat_max * torch.tanh((k_lat * vl_b) / a_lat_max)
             spd_b = torch.sqrt(bvx * bvx + bvy * bvy + 1e-4)
             dd_bx = cb * af_b - sb * al_b - a_coul * bvx / spd_b
             dd_by = sb * af_b + cb * al_b - a_coul * bvy / spd_b
-            dd_wb = k_yaw * (opp_drive * w_max * tb - bva)
+            dd_wb = w_acc_max * torch.tanh(k_yaw * (opp_drive * w_max * tb - bva) / w_acc_max)
 
             # --- Symmetric two-body L4-box contact ---
             pax = ax + x_off * ca
@@ -368,24 +381,27 @@ def wm_step_numpy_batch(
     c_sdf, k_pen, k_imp, mu_col = p.c_sdf, p.k_pen, p.k_imp, p.mu_col
     k_tau_a, k_tau_b = p.k_tau_a, p.k_tau_b
 
+    a_fwd_max, a_lat_max, w_acc_max = p.a_fwd_max, p.a_lat_max, p.w_acc_max
+    inv_af, inv_al, inv_wa = 1.0 / a_fwd_max, 1.0 / a_lat_max, 1.0 / w_acc_max
+
     for _ in range(p.n_sub):
         vf_a = ca * avx + sa * avy
         vl_a = -sa * avx + ca * avy
-        af_a = p.k_fwd * (own_drive * p.v_max * fa - vf_a)
-        al_a = -p.k_lat * vl_a
+        af_a = a_fwd_max * np.tanh(p.k_fwd * (own_drive * p.v_max * fa - vf_a) * inv_af)
+        al_a = -a_lat_max * np.tanh((p.k_lat * vl_a) * inv_al)
         spd_a = np.sqrt(avx * avx + avy * avy + 1e-4)
         dd_ax = ca * af_a - sa * al_a - p.a_coul * avx / spd_a
         dd_ay = sa * af_a + ca * al_a - p.a_coul * avy / spd_a
-        dd_wa = p.k_yaw * (own_drive * p.w_max * ta - ava)
+        dd_wa = w_acc_max * np.tanh(p.k_yaw * (own_drive * p.w_max * ta - ava) * inv_wa)
 
         vf_b = cb * bvx + sb * bvy
         vl_b = -sb * bvx + cb * bvy
-        af_b = p.k_fwd * (opp_drive * p.v_max * fb - vf_b)
-        al_b = -p.k_lat * vl_b
+        af_b = a_fwd_max * np.tanh(p.k_fwd * (opp_drive * p.v_max * fb - vf_b) * inv_af)
+        al_b = -a_lat_max * np.tanh((p.k_lat * vl_b) * inv_al)
         spd_b = np.sqrt(bvx * bvx + bvy * bvy + 1e-4)
         dd_bx = cb * af_b - sb * al_b - p.a_coul * bvx / spd_b
         dd_by = sb * af_b + cb * al_b - p.a_coul * bvy / spd_b
-        dd_wb = p.k_yaw * (opp_drive * p.w_max * tb - bva)
+        dd_wb = w_acc_max * np.tanh(p.k_yaw * (opp_drive * p.w_max * tb - bva) * inv_wa)
 
         pax = ax + x_off * ca
         pay = ay + x_off * sa

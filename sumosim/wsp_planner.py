@@ -83,25 +83,27 @@ def _sigmoid_arr(x: np.ndarray) -> np.ndarray:
 class PlannerConfig:
     """Hyperparameters for Two-Stage Halton CEM + Pure-NumPy BPTT L-BFGS."""
 
-    horizon: int = 16              # 16 steps @ 20 Hz = 0.80 s lookahead
-    n_knots: int = 4               # 4 linear spline knots -> 8D decision space
-    cem_samples: int = 192         # Stage 1 vectorized Halton + structured candidates
+    horizon: int = 16              # 16 steps @ 20 Hz = 0.80 s (sweet spot for WM accuracy & ~20 ms CPU)
+    n_knots: int = 5               # 5 front-loaded spline knots [0, 2, 5, 9, 15] -> 10D decision space
+    cem_samples: int = 96          # Stage 1 vectorized Halton + 12 structured tactical seeds
     cem_iters: int = 2
-    cem_elites: int = 16
-    lbfgs_iters: int = 14          # Stage 2 Two-Loop L-BFGS iterations
+    cem_elites: int = 14
+    lbfgs_iters: int = 8           # Stage 2 Two-Loop L-BFGS iterations
     lbfgs_mem: int = 6
     ring_radius: float = ARENA_RADIUS
-    safe_margin: float = 0.115     # ~6 cm wheel half-track + 5.5 cm latency margin
+    safe_margin: float = 0.130     # safe_r = 0.665 m (combined with outward-velocity CBF tau_cbf = 0.09 s!)
+    tau_cbf: float = 0.090         # outward radial velocity braking lookahead [s] (Control Barrier Function)
     # Unified EFE weights
-    w_self_out: float = 160.0      # strong smooth wall against self ring-out
-    w_self_edge: float = 1.6       # gentle inner-arena preference beyond r > 0.48
-    w_opp_out: float = 14.0        # primary Sumo objective: increase opponent radius r_b
-    w_opp_ring: float = 28.0       # steep bonus as opponent nears/crosses white ring
-    w_approach: float = 3.2        # bridges free space to optimal center-side attack point
-    w_face: float = 0.45           # gentle nose-first alignment (keeps ram & camera toward opp)
-    w_epistemic: float = 9.0       # Active Inference: camera cone overlap over 2D belief grid
-    w_du: float = 0.04             # action smoothness
-    w_u: float = 0.008             # tiny effort tie-breaker
+    w_self_out: float = 280.0      # hard smooth CBF wall against self ring-out
+    w_self_edge: float = 2.0       # steady inner-arena pull beyond r > 0.48
+    w_pin: float = 16.0            # anti-pinning penalty only when pinned near our edge (r_a > 0.44 & r_a > r_b)
+    w_opp_out: float = 15.0        # primary Sumo objective: push opponent outward (r_b)
+    w_opp_ring: float = 32.0       # steep bonus as opponent nears/crosses white ring
+    w_approach: float = 3.2        # decisive approach to optimal center-side attack point
+    w_face: float = 0.48           # nose-first alignment (keeps ram & 125-deg camera on opponent)
+    w_epistemic: float = 9.5       # Active Inference: camera cone overlap over 2D belief grid
+    w_du: float = 0.03             # action smoothness
+    w_u: float = 0.006             # tiny effort tie-breaker
     epi_steps: tuple[int, ...] = (3, 7, 11, 15)
 
 
@@ -114,14 +116,20 @@ class WspSumoPlanner:
         H = self.cfg.horizon
         K = self.cfg.n_knots
 
-        # Linear spline interpolation matrix W (H, K) mapping K knots -> H control steps
-        t_steps = np.linspace(0.0, K - 1, H, dtype=np.float64)
+        # Front-loaded spline knot positions (dense early for 2-step 70-deg Matador turns, wider late)
+        if K == 5:
+            knot_pos = np.array([0.0, 2.0, 5.0, min(10.0, 0.58 * (H - 1)), float(H - 1)], dtype=np.float64)
+        else:
+            knot_pos = np.linspace(0.0, float(H - 1), K, dtype=np.float64)
         W = np.zeros((H, K), dtype=np.float64)
-        for t_i, pos in enumerate(t_steps):
-            k0 = min(int(math.floor(pos)), K - 2)
-            frac = pos - k0
-            W[t_i, k0] = 1.0 - frac
-            W[t_i, k0 + 1] = frac
+        for t_i in range(H):
+            t_f = float(t_i)
+            m = int(np.searchsorted(knot_pos, t_f, side="right")) - 1
+            m = max(0, min(m, K - 2))
+            span = max(knot_pos[m + 1] - knot_pos[m], 1e-6)
+            frac = (t_f - knot_pos[m]) / span
+            W[t_i, m] = 1.0 - frac
+            W[t_i, m + 1] = frac
         self._W = W  # (H, K)
         self._WT = W.T.copy()
 
@@ -129,27 +137,38 @@ class WspSumoPlanner:
         halton = _halton_sequence(self.cfg.cem_samples, K * 2)
         self._halton_z = np.clip((halton - 0.5) * 3.4, -2.0, 2.0)
 
-        # Structured tactical seed templates (full charge, pivots, left/right Matador curves, edge backup)
-        self._seed_knots = np.array(
+        # Structured tactical seed templates (5 knots: t=0, 0.1s, 0.25s, 0.5s, 0.85s)
+        base_seeds = np.array(
             [
-                [[1.6, 1.6], [1.6, 1.6], [1.6, 1.6], [1.6, 1.6]],          # straight full charge
-                [[-1.2, 1.2], [1.4, 1.4], [1.6, 1.6], [1.6, 1.6]],         # pivot left -> charge
-                [[1.2, -1.2], [1.4, 1.4], [1.6, 1.6], [1.6, 1.6]],         # pivot right -> charge
-                [[0.1, 1.5], [1.4, 0.9], [1.5, -0.5], [1.5, 1.5]],         # Matador sidestep left -> flank
-                [[1.5, 0.1], [0.9, 1.4], [-0.5, 1.5], [1.5, 1.5]],         # Matador sidestep right -> flank
-                [[-1.4, -0.6], [-0.9, 0.9], [1.2, 1.2], [1.4, 1.4]],       # reverse-escape left -> counter
-                [[-0.6, -1.4], [0.9, -0.9], [1.2, 1.2], [1.4, 1.4]],       # reverse-escape right -> counter
-                [[-0.7, 0.7], [-0.7, 0.7], [-0.6, 0.6], [-0.5, 0.5]],      # steady CCW search sweep
-                [[0.7, -0.7], [0.7, -0.7], [0.6, -0.6], [0.5, -0.5]],      # steady CW search sweep
-                [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],          # brake / hold
+                [[1.6, 1.6], [1.6, 1.6], [1.6, 1.6], [1.6, 1.6], [1.6, 1.6]],          # straight full charge
+                [[-1.3, 1.3], [1.0, 1.4], [1.6, 1.6], [1.6, 1.6], [1.6, 1.6]],         # quick pivot left -> charge
+                [[1.3, -1.3], [1.4, 1.0], [1.6, 1.6], [1.6, 1.6], [1.6, 1.6]],         # quick pivot right -> charge
+                [[-1.1, 1.5], [1.6, 1.6], [1.6, 1.5], [1.5, -0.7], [1.6, 1.6]],        # Matador 2-step snap left -> sprint -> hook right
+                [[1.5, -1.1], [1.6, 1.6], [1.5, 1.6], [-0.7, 1.5], [1.6, 1.6]],        # Matador 2-step snap right -> sprint -> hook left
+                [[-1.6, -0.1], [-1.1, 1.4], [1.6, 1.6], [1.6, -0.6], [1.6, 1.6]],      # J-turn peel left (escape nose-to-nose pin!)
+                [[-0.1, -1.6], [1.4, -1.1], [1.6, 1.6], [-0.6, 1.6], [1.6, 1.6]],      # J-turn peel right
+                [[-1.5, -0.6], [-1.2, 0.8], [1.2, 1.4], [1.5, 1.5], [1.5, 1.5]],       # edge reverse-escape left
+                [[-0.6, -1.5], [0.8, -1.2], [1.4, 1.2], [1.5, 1.5], [1.5, 1.5]],       # edge reverse-escape right
+                [[-0.7, 0.7], [-0.7, 0.7], [-0.7, 0.7], [-0.6, 0.6], [-0.5, 0.5]],     # steady CCW search sweep
+                [[0.7, -0.7], [0.7, -0.7], [0.7, -0.7], [0.6, -0.6], [0.5, -0.5]],     # steady CW search sweep
+                [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],          # brake / hold
             ],
             dtype=np.float64,
         )
+        if K == 5:
+            self._seed_knots = base_seeds
+        else:
+            idx_s = np.round(np.linspace(0, 4, K)).astype(int)
+            self._seed_knots = base_seeds[:, idx_s, :]
 
-        # Step time weights (ramp up smoothly toward horizon end + terminal emphasis)
-        tw = np.linspace(0.55, 1.35, H, dtype=np.float64)
+        # Step time weights: steady aggression across the 0.80 s horizon with terminal emphasis
+        tw = np.linspace(0.60, 1.30, H, dtype=np.float64)
         tw[-1] *= 2.0
         self._tw = tw / tw.mean()
+        frac_t = np.linspace(0.0, 1.0, H, dtype=np.float64)
+        self._push_ramp = 0.45 + 0.55 * frac_t
+        self._push_ramp /= self._push_ramp.mean()
+        self._app_ramp = 0.55 + 0.45 * frac_t
         self._epi_set = set(int(i) for i in self.cfg.epi_steps if 0 <= i < H)
         self._epi_scale = float(H) / max(len(self._epi_set), 1)
 
@@ -157,12 +176,18 @@ class WspSumoPlanner:
         self._z_warm = np.zeros((K, 2), dtype=np.float64)
         self.last_traj_a: np.ndarray = np.zeros((H + 1, 2), dtype=np.float64)
         self.last_traj_b: np.ndarray = np.zeros((H + 1, 2), dtype=np.float64)
+        self.last_states: np.ndarray = np.zeros((H + 1, STATE_DIM), dtype=np.float64)
+        self.last_u_plan: np.ndarray = np.zeros((H, 2), dtype=np.float64)
+        self.last_cem_trajs_a: np.ndarray = np.zeros((0, H + 1, 2), dtype=np.float64)
         self.last_cost: float = 0.0
 
     def reset(self) -> None:
         self._z_warm.fill(0.0)
         self.last_traj_a.fill(0.0)
         self.last_traj_b.fill(0.0)
+        self.last_states.fill(0.0)
+        self.last_u_plan.fill(0.0)
+        self.last_cem_trajs_a = np.zeros((0, self.cfg.horizon + 1, 2), dtype=np.float64)
         self.last_cost = 0.0
 
     # ------------------------------------------------------------------
@@ -232,18 +257,30 @@ class WspSumoPlanner:
             ax, ay, sa, ca = s[:, 0], s[:, 1], s[:, 2], s[:, 3]
             bx, by = s[:, 7], s[:, 8]
 
-            # 1. Self safety barrier
+            # 1. Self safety Control Barrier Function (CBF): r_cbf = r_a + tau_cbf * softplus(v_out)
+            # Brakes early when flying outward fast (skid protection!) while allowing slow edge pushes!
             ra = np.sqrt(ax * ax + ay * ay + 1e-6)
-            pen_out = _softplus_arr(22.0 * (ra - safe_r)) / 22.0
+            v_out = (ax * s[:, 4] + ay * s[:, 5]) / ra
+            v_out_pos = _softplus_arr(10.0 * v_out) * 0.1
+            r_cbf = ra + cfg.tau_cbf * v_out_pos
+            pen_out = _softplus_arr(24.0 * (r_cbf - safe_r)) / 24.0
             pen_edge = _softplus_arr(12.0 * (ra - 0.48)) / 12.0
-            j_safe = cfg.w_self_out * (pen_out * pen_out + 0.12 * pen_out) + cfg.w_self_edge * (pen_edge * pen_edge)
+            j_safe = cfg.w_self_out * (pen_out * pen_out + 0.15 * pen_out) + cfg.w_self_edge * (pen_edge * pen_edge)
 
-            # 2. Pragmatic Sumo objective (weighted by certainty)
+            # 2. Pragmatic Sumo objective (soft center-dominance gated push + edge anti-pinning)
             rb = np.sqrt(bx * bx + by * by + 1e-6)
             opp_ring_pen = _softplus_arr(14.0 * (rb - opp_ring_th)) / 14.0
-            j_push = -cfg.w_opp_out * rb - cfg.w_opp_ring * opp_ring_pen
+            dom_s = _sigmoid_arr(10.0 * (rb - ra + 0.08))
+            dom = 0.25 + 0.75 * dom_s
+            pr = self._push_ramp[k]
+            j_push_raw = pr * (-cfg.w_opp_out * rb - cfg.w_opp_ring * opp_ring_pen)
+            j_push = dom * j_push_raw
 
-            # Optimal attack point slightly on the arena-center side of B
+            pen_pin_out = _softplus_arr(12.0 * (ra - rb - 0.06)) / 12.0
+            pen_pin_edge = _softplus_arr(10.0 * (ra - 0.44)) / 10.0
+            j_pin = cfg.w_pin * pen_pin_out * pen_pin_edge
+
+            # Optimal attack point slightly on the arena-center side of B (ramped toward 2nd half of horizon)
             rb_s = np.sqrt(bx * bx + by * by + 0.04)
             px_atk = bx - 0.15 * (bx / rb_s)
             py_atk = by - 0.15 * (by / rb_s)
@@ -253,7 +290,8 @@ class WspSumoPlanner:
             dab_y = by - ay
             d_ab = np.sqrt(dab_x * dab_x + dab_y * dab_y + 0.01)
             cos_face = (ca * dab_x + sa * dab_y) / d_ab
-            j_prag = cert * (j_push + cfg.w_approach * d_atk + cfg.w_face * (1.0 - cos_face))
+            ar = self._app_ramp[k]
+            j_prag = cert * (j_push + j_pin + ar * (cfg.w_approach * d_atk + cfg.w_face * (1.0 - cos_face)))
 
             # 3. Epistemic Active-Inference camera-cone overlap (weighted by uncertainty)
             j_epi = 0.0
@@ -455,6 +493,8 @@ class WspSumoPlanner:
 
         v_max, w_max = p.v_max, p.w_max
         k_fwd, k_lat, k_yaw, a_coul = p.k_fwd, p.k_lat, p.k_yaw, p.a_coul
+        a_fwd_max, a_lat_max, w_acc_max = p.a_fwd_max, p.a_lat_max, p.w_acc_max
+        inv_af, inv_al, inv_wa = 1.0 / a_fwd_max, 1.0 / a_lat_max, 1.0 / w_acc_max
         hx, hy, x_off, r_pad = p.hx, p.hy, p.x_off, p.r_pad
         c_sdf, k_pen, k_imp, mu_col = p.c_sdf, p.k_pen, p.k_imp, p.mu_col
         k_tau_a, k_tau_b = p.k_tau_a, p.k_tau_b
@@ -477,6 +517,8 @@ class WspSumoPlanner:
         if store_traj:
             self.last_traj_a[0] = (ax, ay)
             self.last_traj_b[0] = (bx, by)
+            self.last_states[0] = (ax, ay, sa, ca, avx, avy, ava, bx, by, sb, cb, bvx, bvy, bva)
+            self.last_u_plan[:] = u_plan
 
         a_lag2_x, a_lag2_y = float(a_hist2[0]), float(a_hist2[1])
         a_lag1_x, a_lag1_y = float(a_hist1[0]), float(a_hist1[1])
@@ -546,21 +588,27 @@ class WspSumoPlanner:
             for _ in range(nsub):
                 vf_a = ca * avx + sa * avy
                 vl_a = -sa * avx + ca * avy
-                af_a = k_fwd * (own_drv * v_max * fa - vf_a)
-                al_a = -k_lat * vl_a
+                th_fa = math.tanh(k_fwd * (own_drv * v_max * fa - vf_a) * inv_af)
+                th_la = math.tanh((k_lat * vl_a) * inv_al)
+                af_a = a_fwd_max * th_fa
+                al_a = -a_lat_max * th_la
                 spd_a = math.sqrt(avx * avx + avy * avy + 1e-4)
                 dd_ax = ca * af_a - sa * al_a - a_coul * avx / spd_a
                 dd_ay = sa * af_a + ca * al_a - a_coul * avy / spd_a
-                dd_wa = k_yaw * (own_drv * w_max * ta - ava)
+                th_wa = math.tanh(k_yaw * (own_drv * w_max * ta - ava) * inv_wa)
+                dd_wa = w_acc_max * th_wa
 
                 vf_b = cb * bvx + sb * bvy
                 vl_b = -sb * bvx + cb * bvy
-                af_b = k_fwd * (opp_drv * v_max * fb - vf_b)
-                al_b = -k_lat * vl_b
+                th_fb = math.tanh(k_fwd * (opp_drv * v_max * fb - vf_b) * inv_af)
+                th_lb = math.tanh((k_lat * vl_b) * inv_al)
+                af_b = a_fwd_max * th_fb
+                al_b = -a_lat_max * th_lb
                 spd_b = math.sqrt(bvx * bvx + bvy * bvy + 1e-4)
                 dd_bx = cb * af_b - sb * al_b - a_coul * bvx / spd_b
                 dd_by = sb * af_b + cb * al_b - a_coul * bvy / spd_b
-                dd_wb = k_yaw * (opp_drv * w_max * tb - bva)
+                th_wb = math.tanh(k_yaw * (opp_drv * w_max * tb - bva) * inv_wa)
+                dd_wb = w_acc_max * th_wb
 
                 dx = (ax + x_off * ca) - (bx + x_off * cb)
                 dy = (ay + x_off * sa) - (by + x_off * sb)
@@ -603,8 +651,8 @@ class WspSumoPlanner:
                 sb_n, cb_n = sb_u * inv_b, cb_u * inv_b
 
                 sub_caches.append((
-                    sa, ca, avx, avy, af_a, al_a, spd_a,
-                    sb, cb, bvx, bvy, af_b, al_b, spd_b,
+                    sa, ca, avx, avy, af_a, al_a, spd_a, th_fa, th_la, th_wa,
+                    sb, cb, bvx, bvy, af_b, al_b, spd_b, th_fb, th_lb, th_wb,
                     c1, c2,
                     cd_a, sd_a, sa_u, ca_u, inv_a,
                     cd_b, sd_b, sb_u, cb_u, inv_b,
@@ -615,26 +663,44 @@ class WspSumoPlanner:
             if store_traj:
                 self.last_traj_a[k + 1] = (ax, ay)
                 self.last_traj_b[k + 1] = (bx, by)
+                self.last_states[k + 1] = (ax, ay, sa, ca, avx, avy, ava, bx, by, sb, cb, bvx, bvy, bva)
 
             a_lag2_x, a_lag2_y = a_lag1_x, a_lag1_y
             a_lag1_x, a_lag1_y = a_curr_x, a_curr_y
 
-            # Step cost & cache
+            # Step cost & cache (with outward-velocity Control Barrier Function)
             tw = float(self._tw[k])
             ra = math.sqrt(ax * ax + ay * ay + 1e-6)
-            z_out = 22.0 * (ra - safe_r)
-            pen_out = _softplus_s(z_out) / 22.0
+            v_out = (ax * avx + ay * avy) / ra
+            z_vo = 10.0 * v_out
+            vo_pos = _softplus_s(z_vo) * 0.1
+            sig_vo = _sigmoid_s(z_vo)
+            r_cbf = ra + cfg.tau_cbf * vo_pos
+            z_out = 24.0 * (r_cbf - safe_r)
+            pen_out = _softplus_s(z_out) / 24.0
             sig_out = _sigmoid_s(z_out)
             z_ed = 12.0 * (ra - 0.48)
             pen_ed = _softplus_s(z_ed) / 12.0
             sig_ed = _sigmoid_s(z_ed)
-            j_safe = cfg.w_self_out * (pen_out * pen_out + 0.12 * pen_out) + cfg.w_self_edge * (pen_ed * pen_ed)
+            j_safe = cfg.w_self_out * (pen_out * pen_out + 0.15 * pen_out) + cfg.w_self_edge * (pen_ed * pen_ed)
 
             rb = math.sqrt(bx * bx + by * by + 1e-6)
             z_br = 14.0 * (rb - opp_ring_th)
             pen_br = _softplus_s(z_br) / 14.0
             sig_br = _sigmoid_s(z_br)
-            j_push = -cfg.w_opp_out * rb - cfg.w_opp_ring * pen_br
+            dom_s = _sigmoid_s(10.0 * (rb - ra + 0.08))
+            dom = 0.25 + 0.75 * dom_s
+            pr = float(self._push_ramp[k])
+            j_push_raw = pr * (-cfg.w_opp_out * rb - cfg.w_opp_ring * pen_br)
+            j_push = dom * j_push_raw
+
+            z_po = 12.0 * (ra - rb - 0.06)
+            pen_po = _softplus_s(z_po) / 12.0
+            sig_po = _sigmoid_s(z_po)
+            z_pe = 10.0 * (ra - 0.44)
+            pen_pe = _softplus_s(z_pe) / 10.0
+            sig_pe = _sigmoid_s(z_pe)
+            j_pin = cfg.w_pin * pen_po * pen_pe
 
             rb_s = math.sqrt(bx * bx + by * by + 0.04)
             px_atk = bx - 0.15 * (bx / rb_s)
@@ -647,7 +713,8 @@ class WspSumoPlanner:
             dab_y = by - ay
             d_ab = math.sqrt(dab_x * dab_x + dab_y * dab_y + 0.01)
             cos_face = (ca * dab_x + sa * dab_y) / d_ab
-            j_prag = cert * (j_push + cfg.w_approach * d_atk + cfg.w_face * (1.0 - cos_face))
+            ar = float(self._app_ramp[k])
+            j_prag = cert * (j_push + j_pin + ar * (cfg.w_approach * d_atk + cfg.w_face * (1.0 - cos_face)))
 
             epi_cache = None
             j_epi = 0.0
@@ -670,8 +737,9 @@ class WspSumoPlanner:
             u_prev_l, u_prev_r = uk_l, uk_r
 
             cost_cache = (
-                ax, ay, sa, ca, bx, by, ra, pen_out, sig_out, pen_ed, sig_ed,
-                rb, sig_br, rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
+                ax, ay, sa, ca, avx, avy, bx, by, ra, v_out, sig_vo, pen_out, sig_out, pen_ed, sig_ed,
+                rb, sig_br, dom_s, dom, j_push_raw, pen_po, sig_po, pen_pe, sig_pe,
+                rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
                 epi_cache, du_l, du_r, uk_l, uk_r,
             )
             step_tape.append((opp_cache, sub_caches, cost_cache))
@@ -689,11 +757,13 @@ class WspSumoPlanner:
         for k in range(H - 1, -1, -1):
             opp_cache, sub_caches, cost_cache = step_tape[k]
             (
-                ax_e, ay_e, sa_e, ca_e, bx_e, by_e, ra, pen_out, sig_out, pen_ed, sig_ed,
-                rb, sig_br, rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
+                ax_e, ay_e, sa_e, ca_e, avx_e, avy_e, bx_e, by_e, ra, v_out, sig_vo, pen_out, sig_out, pen_ed, sig_ed,
+                rb, sig_br, dom_s, dom, j_push_raw, pen_po, sig_po, pen_pe, sig_pe,
+                rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
                 epi_cache, du_l, du_r, uk_l, uk_r,
             ) = cost_cache
             tw = float(self._tw[k])
+            ar = float(self._app_ramp[k])
 
             # Action smoothness & effort cost grads
             g_u_plan[k, 0] += 2.0 * cfg.w_du * du_l + 2.0 * cfg.w_u * uk_l
@@ -702,23 +772,37 @@ class WspSumoPlanner:
                 g_u_plan[k - 1, 0] -= 2.0 * cfg.w_du * du_l
                 g_u_plan[k - 1, 1] -= 2.0 * cfg.w_du * du_r
 
-            # 1. Self safety barrier grads
-            d_jsafe_dra = (
-                cfg.w_self_out * (2.0 * pen_out + 0.12) * sig_out
-                + cfg.w_self_edge * (2.0 * pen_ed) * sig_ed
-            ) * tw
-            g_ax += d_jsafe_dra * (ax_e / ra)
-            g_ay += d_jsafe_dra * (ay_e / ra)
+            # 1. Self safety Control Barrier Function (CBF) grads
+            g_rcbf = cfg.w_self_out * (2.0 * pen_out + 0.15) * sig_out * tw
+            g_ra_safe = g_rcbf + cfg.w_self_edge * (2.0 * pen_ed) * sig_ed * tw
+            g_vout = g_rcbf * cfg.tau_cbf * sig_vo
+            inv_ra = 1.0 / ra
+            g_ax += g_ra_safe * (ax_e * inv_ra) + g_vout * ((avx_e - v_out * ax_e * inv_ra) * inv_ra)
+            g_ay += g_ra_safe * (ay_e * inv_ra) + g_vout * ((avy_e - v_out * ay_e * inv_ra) * inv_ra)
+            g_avx += g_vout * (ax_e * inv_ra)
+            g_avy += g_vout * (ay_e * inv_ra)
 
-            # 2. Pragmatic Sumo grads
+            # 2. Pragmatic Sumo grads (soft center-dominance gated push + edge anti-pinning)
             if cert > 0.0:
                 ctw = cert * tw
-                d_jpush_drb = (-cfg.w_opp_out - cfg.w_opp_ring * sig_br) * ctw
-                g_bx += d_jpush_drb * (bx_e / rb)
-                g_by += d_jpush_drb * (by_e / rb)
+                pr = float(self._push_ramp[k])
+                d_dom = 0.75 * 10.0 * dom_s * (1.0 - dom_s)
+                d_jpush_raw_drb = pr * (-cfg.w_opp_out - cfg.w_opp_ring * sig_br)
+                d_jpush_drb = (dom * d_jpush_raw_drb + d_dom * j_push_raw) * ctw
+                d_jpush_dra = (-d_dom * j_push_raw) * ctw
+
+                d_jpin_dra = cfg.w_pin * (sig_po * pen_pe + pen_po * sig_pe) * ctw
+                d_jpin_drb = -cfg.w_pin * (sig_po * pen_pe) * ctw
+
+                g_ra_tot = d_jpush_dra + d_jpin_dra
+                g_rb_tot = d_jpush_drb + d_jpin_drb
+                g_ax += g_ra_tot * (ax_e / ra)
+                g_ay += g_ra_tot * (ay_e / ra)
+                g_bx += g_rb_tot * (bx_e / rb)
+                g_by += g_rb_tot * (by_e / rb)
 
                 # Approach to px_atk = bx - 0.15 * bx / rb_s
-                g_datk = cfg.w_approach * ctw
+                g_datk = cfg.w_approach * ar * ctw
                 g_ex = g_datk * (ex_atk / d_atk)
                 g_ey = g_datk * (ey_atk / d_atk)
                 g_ax += g_ex
@@ -727,7 +811,6 @@ class WspSumoPlanner:
                 g_py = -g_ey
                 inv_rbs = 1.0 / rb_s
                 inv_rbs3 = inv_rbs * inv_rbs * inv_rbs
-                # d(bx/rb_s)/dbx = (rb_s^2 - bx^2)/rb_s^3, d(bx/rb_s)/dby = -bx*by/rb_s^3
                 dpx_dbx = 1.0 - 0.15 * (inv_rbs - bx_e * bx_e * inv_rbs3)
                 dpx_dby = 0.15 * (bx_e * by_e * inv_rbs3)
                 dpy_dbx = 0.15 * (bx_e * by_e * inv_rbs3)
@@ -735,8 +818,8 @@ class WspSumoPlanner:
                 g_bx += dpx_dbx * g_px + dpy_dbx * g_py
                 g_by += dpx_dby * g_px + dpy_dby * g_py
 
-                # Facing opponent: -w_face * cos_face
-                g_cf = -cfg.w_face * ctw
+                # Facing opponent: -w_face * ar * cos_face
+                g_cf = -cfg.w_face * ar * ctw
                 inv_dab = 1.0 / d_ab
                 g_ca += g_cf * (dab_x * inv_dab)
                 g_sa += g_cf * (dab_y * inv_dab)
@@ -767,8 +850,8 @@ class WspSumoPlanner:
             g_fa = g_ta = g_fb = g_tb = 0.0
             for sub in range(nsub - 1, -1, -1):
                 (
-                    sa0, ca0, avx0, avy0, af_a, al_a, spd_a,
-                    sb0, cb0, bvx0, bvy0, af_b, al_b, spd_b,
+                    sa0, ca0, avx0, avy0, af_a, al_a, spd_a, th_fa, th_la, th_wa,
+                    sb0, cb0, bvx0, bvy0, af_b, al_b, spd_b, th_fb, th_lb, th_wb,
                     c1, c2,
                     cd_a, sd_a, sa_u, ca_u, inv_a,
                     cd_b, sd_b, sb_u, cb_u, inv_b,
@@ -836,30 +919,30 @@ class WspSumoPlanner:
                 g_cb0 += -x_off * g_dx_c + g_cb1
                 g_sb0 += -x_off * g_dy_c + g_sb1
 
-                # Bot A drive & Coulomb friction
+                # Bot A traction-saturated drive & Coulomb friction
                 inv_sa = 1.0 / spd_a
                 inv_sa3 = inv_sa * inv_sa * inv_sa
                 g_af_a = ca0 * g_dd_ax + sa0 * g_dd_ay
                 g_al_a = -sa0 * g_dd_ax + ca0 * g_dd_ay
                 g_ca0 += af_a * g_dd_ax + al_a * g_dd_ay
                 g_sa0 += -al_a * g_dd_ax + af_a * g_dd_ay
-                # Coulomb: -a_coul * avx / spd_a
                 dot_ca = avx0 * g_dd_ax + avy0 * g_dd_ay
                 g_avx0 = g_avx_n + g_vrx_c - a_coul * (g_dd_ax * inv_sa - avx0 * dot_ca * inv_sa3)
                 g_avy0 = g_avy_n + g_vry_c - a_coul * (g_dd_ay * inv_sa - avy0 * dot_ca * inv_sa3)
-                # af_a = k_fwd * (own_drv*v_max*fa - vf_a), al_a = -k_lat * vl_a
-                g_fa += k_fwd * own_drv * v_max * g_af_a
-                g_vf_a = -k_fwd * g_af_a
-                g_vl_a = -k_lat * g_al_a
+                s_fa = 1.0 - th_fa * th_fa
+                s_la = 1.0 - th_la * th_la
+                s_wa = 1.0 - th_wa * th_wa
+                g_fa += k_fwd * own_drv * v_max * s_fa * g_af_a
+                g_vf_a = -k_fwd * s_fa * g_af_a
+                g_vl_a = -k_lat * s_la * g_al_a
                 g_ca0 += avx0 * g_vf_a + avy0 * g_vl_a
                 g_sa0 += avy0 * g_vf_a - avx0 * g_vl_a
                 g_avx0 += ca0 * g_vf_a - sa0 * g_vl_a
                 g_avy0 += sa0 * g_vf_a + ca0 * g_vl_a
-                # dd_wa = k_yaw * (own_drv*w_max*ta - ava0)
-                g_ta += k_yaw * own_drv * w_max * g_dd_wa
-                g_ava0 = g_ava_n - k_yaw * g_dd_wa
+                g_ta += k_yaw * own_drv * w_max * s_wa * g_dd_wa
+                g_ava0 = g_ava_n - k_yaw * s_wa * g_dd_wa
 
-                # Bot B drive & Coulomb friction
+                # Bot B traction-saturated drive & Coulomb friction
                 inv_sb = 1.0 / spd_b
                 inv_sb3 = inv_sb * inv_sb * inv_sb
                 g_af_b = cb0 * g_dd_bx + sb0 * g_dd_by
@@ -869,15 +952,18 @@ class WspSumoPlanner:
                 dot_cb = bvx0 * g_dd_bx + bvy0 * g_dd_by
                 g_bvx0 = g_bvx_n - g_vrx_c - a_coul * (g_dd_bx * inv_sb - bvx0 * dot_cb * inv_sb3)
                 g_bvy0 = g_bvy_n - g_vry_c - a_coul * (g_dd_by * inv_sb - bvy0 * dot_cb * inv_sb3)
-                g_fb += k_fwd * opp_drv * v_max * g_af_b
-                g_vf_b = -k_fwd * g_af_b
-                g_vl_b = -k_lat * g_al_b
+                s_fb = 1.0 - th_fb * th_fb
+                s_lb = 1.0 - th_lb * th_lb
+                s_wb = 1.0 - th_wb * th_wb
+                g_fb += k_fwd * opp_drv * v_max * s_fb * g_af_b
+                g_vf_b = -k_fwd * s_fb * g_af_b
+                g_vl_b = -k_lat * s_lb * g_al_b
                 g_cb0 += bvx0 * g_vf_b + bvy0 * g_vl_b
                 g_sb0 += bvy0 * g_vf_b - bvx0 * g_vl_b
                 g_bvx0 += cb0 * g_vf_b - sb0 * g_vl_b
                 g_bvy0 += sb0 * g_vf_b + cb0 * g_vl_b
-                g_tb += k_yaw * opp_drv * w_max * g_dd_wb
-                g_bva0 = g_bva_n - k_yaw * g_dd_wb
+                g_tb += k_yaw * opp_drv * w_max * s_wb * g_dd_wb
+                g_bva0 = g_bva_n - k_yaw * s_wb * g_dd_wb
 
                 g_sa, g_ca, g_avx, g_avy, g_ava = g_sa0, g_ca0, g_avx0, g_avy0, g_ava0
                 g_sb, g_cb, g_bvx, g_bvy, g_bva = g_sb0, g_cb0, g_bvx0, g_bvy0, g_bva0
@@ -983,8 +1069,19 @@ class WspSumoPlanner:
                 best_c = float(costs[order[0]])
                 best_z = cand[order[0]].reshape(-1).copy()
             elites = cand[order[: self.cfg.cem_elites]].reshape(self.cfg.cem_elites, D)
-            mean = elites.mean(axis=0)
-            std = np.maximum(elites.std(axis=0), 0.12)
+            if it == 0:
+                # Roll out top-5 diverse CEM candidates once for world-model visualization
+                top_z = cand[order[:5]]
+                self.last_cem_trajs_a = self._rollout_xy_batch(
+                    s0, top_z, u_prev2, u_prev1, a_hist2, a_hist1, online
+                )
+            # Unimodal elite clustering around best_z prevents symmetric L/R Matador modes
+            # from averaging out into a straight head-on crash!
+            dists_e = np.linalg.norm(elites - best_z[None, :], axis=1)
+            k_near = max(4, self.cfg.cem_elites // 2)
+            near_elites = elites[np.argsort(dists_e)[:k_near]]
+            mean = near_elites.mean(axis=0)
+            std = np.maximum(near_elites.std(axis=0), 0.14)
 
         # --- Stage 2: Exact Reverse-Mode BPTT Two-Loop L-BFGS ---
         z = best_z.copy()
@@ -1064,6 +1161,46 @@ class WspSumoPlanner:
         self._z_warm[:-1] = 0.7 * z_mat[:-1] + 0.3 * z_mat[1:]
         self._z_warm[-1] = z_mat[-1]
         return np.clip(u_plan[0], -1.0, 1.0).astype(np.float32)
+
+    def _rollout_xy_batch(
+        self,
+        s0: np.ndarray,
+        z_batch: np.ndarray,
+        u_prev2: np.ndarray,
+        u_prev1: np.ndarray,
+        a_hist2: np.ndarray,
+        a_hist1: np.ndarray,
+        online: OnlineEstimate,
+    ) -> np.ndarray:
+        """Roll out a small batch ``z_batch (B, K, 2)`` and return bot-A XY paths ``(B, H+1, 2)``."""
+        B = z_batch.shape[0]
+        H = self.cfg.horizon
+        p = self.wm
+        u_plan = np.einsum("hk,bkd->bhd", self._W, np.tanh(z_batch))
+        alpha = float(np.clip(2.0 - p.latency_steps, 0.0, 1.0))
+        one_m_a = 1.0 - alpha
+
+        s = np.repeat(s0[None, :], B, axis=0)
+        a_lag2 = np.repeat(a_hist2[None, :], B, axis=0)
+        a_lag1 = np.repeat(a_hist1[None, :], B, axis=0)
+        out = np.empty((B, H + 1, 2), dtype=np.float64)
+        out[:, 0, :] = s[:, :2]
+        for k in range(H):
+            if k == 0:
+                u_eff = np.repeat((one_m_a * u_prev2 + alpha * u_prev1)[None, :], B, axis=0)
+            elif k == 1:
+                u_eff = one_m_a * u_prev1[None, :] + alpha * u_plan[:, 0, :]
+            else:
+                u_eff = one_m_a * u_plan[:, k - 2, :] + alpha * u_plan[:, k - 1, :]
+            u_b = predict_opp_action_batch(s, a_lag2, online.opp_charge, online.opp_steer, self.cfg.ring_radius)
+            a_curr = s[:, :2].copy()
+            s = wm_step_numpy_batch(
+                s, u_eff, u_b, p,
+                own_drive=online.own_drive, opp_drive=online.opp_drive, opp_resistance=online.opp_resistance,
+            )
+            a_lag2, a_lag1 = a_lag1, a_curr
+            out[:, k + 1, :] = s[:, :2]
+        return out
 
     def act_from_observer(self, observer: SumoBeliefObserver) -> np.ndarray:
         """Convenience entrypoint taking all state, belief & online estimates from ``SumoBeliefObserver``."""

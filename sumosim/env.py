@@ -307,6 +307,7 @@ class JetBotSumoEnv(gym.Env):
         A = mujoco.mjtObj.mjOBJ_ACTUATOR
         self._act = {p: (self._id(A, f"{p}_left_act"), self._id(A, f"{p}_right_act")) for p in ("bot_a", "bot_b")}
         self._cam = {p: self._id(mujoco.mjtObj.mjOBJ_CAMERA, f"{p}_cam") for p in ("bot_a", "bot_b")}
+        self._broadcast_cam = self._id(mujoco.mjtObj.mjOBJ_CAMERA, "broadcast")
 
         self._bot_geoms = {p: {g for g, n in enumerate(self._geom_names) if n.startswith(p + "_")} for p in ("bot_a", "bot_b")}
         self._bot_a_geoms, self._bot_b_geoms = self._bot_geoms["bot_a"], self._bot_geoms["bot_b"]
@@ -542,11 +543,13 @@ class JetBotSumoEnv(gym.Env):
             seated = i < N_SEATED
             ok = False
             if shown < n:
-                for _ in range(20):
+                for _ in range(25):
                     ang = rng.uniform(0, 2 * np.pi)
                     rad = rng.uniform(R + 1.0, R + 2.6) if seated else rng.uniform(R + 0.45, R + 2.8)
                     pos = np.array([rad * math.cos(ang), rad * math.sin(ang)])
-                    if self._free_floor(pos, 0.45) and all(np.linalg.norm(pos - q) > 0.8 for q in placed):
+                    # Keep the default broadcast sightline (south side y < -0.55, |x| < 0.70) clear when possible
+                    in_bcast = pos[1] < -0.55 and abs(pos[0]) < 0.70 and pos[1] > -2.65
+                    if (not in_bcast) and self._free_floor(pos, 0.45) and all(np.linalg.norm(pos - q) > 0.8 for q in placed):
                         ok = True
                         break
             if ok:
@@ -562,6 +565,8 @@ class JetBotSumoEnv(gym.Env):
                 self._set_rgb(parts["chair"], CHAIRS[rng.integers(len(CHAIRS))], rng, 0.1)
             else:
                 d.mocap_pos[mid] = hidden + (i, 0, 0)
+
+        self._aim_clear_broadcast_camera(placed)
 
         cable = np.array([(*a, *b) for a, b in zip(CABLE_POINTS[:-1], CABLE_POINTS[1:], strict=True)])
         tape = np.array([(-TAPE_HALF_LENGTH, 0.0, TAPE_HALF_LENGTH, 0.0)])
@@ -653,6 +658,47 @@ class JetBotSumoEnv(gym.Env):
                 d.mocap_pos[mid] = (centre[0], centre[1], 0.0)
                 d.mocap_quat[mid] = _yaw_quat(yaw)
                 break
+
+    def _aim_clear_broadcast_camera(self, spectators: list[np.ndarray]) -> None:
+        """Place the spectator ``broadcast`` camera on an unobstructed azimuth (no heads/cabinets blocking videos)."""
+        best_pos = np.array([0.0, -2.0, 1.48], dtype=np.float64)
+        best_score = -1e9
+        angles_deg = (-90.0, -60.0, -120.0, 0.0, 180.0, 90.0, 60.0, 120.0, -30.0, -150.0, 30.0, 150.0)
+        for deg in angles_deg:
+            rad = math.radians(deg)
+            cxy = np.array([2.0 * math.cos(rad), 2.0 * math.sin(rad)], dtype=np.float64)
+            # Check room walls & furniture along the sightline from camera to arena center
+            clear_cam = self._free_floor(cxy, 0.38)
+            clear_mid = self._free_floor(0.55 * cxy, 0.30)
+            clear_near = self._free_floor(0.80 * cxy, 0.32)
+            min_spec = 9.0
+            seg_len2 = float(np.dot(cxy, cxy))
+            for q in spectators:
+                # Distance from spectator q to segment [0 -> cxy]
+                t = float(np.clip(np.dot(q, cxy) / max(seg_len2, 1e-6), 0.0, 1.15))
+                d_seg = float(np.linalg.norm(q - t * cxy))
+                min_spec = min(min_spec, d_seg)
+            score = (4.0 if clear_cam else 0.0) + (3.0 if clear_mid else 0.0) + (3.0 if clear_near else 0.0) + min(min_spec, 1.5)
+            # Small preference for the canonical -90 deg view when equally unobstructed
+            if deg == -90.0:
+                score += 0.25
+            if score > best_score:
+                best_score = score
+                best_pos = np.array([cxy[0], cxy[1], 1.48], dtype=np.float64)
+            if clear_cam and clear_mid and clear_near and min_spec > 0.72:
+                break
+
+        target = np.array([0.0, 0.0, 0.04], dtype=np.float64)
+        fwd = target - best_pos
+        fwd /= max(float(np.linalg.norm(fwd)), 1e-9)
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        right /= max(float(np.linalg.norm(right)), 1e-9)
+        up = np.cross(right, fwd)
+        mat = np.stack([right, up, -fwd], axis=1)
+        quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(quat, mat.flatten())
+        self.model.cam_pos[self._broadcast_cam] = best_pos
+        self.model.cam_quat[self._broadcast_cam] = quat
 
     def _free_floor(self, pos: np.ndarray, margin: float) -> bool:
         """Whether a floor point (world xy) is inside the room and ``margin`` clear of its furniture."""

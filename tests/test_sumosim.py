@@ -331,6 +331,21 @@ def test_wsp_belief_grid_negative_info_and_lifting() -> None:
     assert np.hypot(s[7] - s[0], s[8] - s[1]) == pytest.approx(np.hypot(0.45, 0.05), abs=1e-6)
     assert obs.grid.certainty() > 0.30
 
+    # Tactile blind-spot push explanation: unexpected +X shove while opponent is NOT visible
+    # localizes the opponent behind us (-X) in the 2D belief grid!
+    obs2 = SumoBeliefObserver()
+    obs2.reset()
+    s_init = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,  -0.30, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    obs2.update_from_gt(s_init, simulate_fov=True)
+    obs2.record_action(np.array([0.0, 0.0]))
+    # Opponent invisible behind us shoves us forward (+X) at 0.45 m/s in 1 step!
+    s_shoved = np.array([0.02, 0.0, 0.0, 1.0, 0.45, 0.0, 0.0,  -0.25, 0.0, 0.0, 1.0, 0.45, 0.0, 0.0], dtype=np.float64)
+    s_out = obs2.update_from_gt(s_shoved, simulate_fov=True)
+    diag = obs2.diagnostics()
+    assert diag["blind_hit"] is True and diag["f_ext_mag"] > 3.0
+    assert "BLIND-SIDE" in diag["opp_intent"]
+    assert s_out[7] < 0.0  # inferred opponent behind us (-X)
+
 
 def test_wsp_encoder_architecture_and_export(tmp_path: Path) -> None:
     import torch
@@ -383,7 +398,7 @@ def test_wsp_end_to_end_overlay_and_ppo_v4_baseline() -> None:
         frame = env.render()
         assert frame is not None
         diag = compose_diagnostic_frame(frame, ctrl_vis, "test", info["wsp_state"])
-        assert diag.shape == (240, 320 + 260, 3)
+        assert diag.shape == (240, 320 + 320, 3)
 
         # Verify archived PPO v4 baseline loads in pure PyTorch and duels seamlessly at 128x96
         ppo_ckpt = Path(__file__).resolve().parent.parent / "runs" / "baselines" / "ppo_v4_final.zip"

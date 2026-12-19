@@ -653,22 +653,41 @@ def render_real_recording_overlay(
     stride: int = 3,
     device: str = "cpu",
 ) -> Path | None:
-    """Run ``WspEgoEncoder`` on real lab JetBot recordings and save a visual Sim2Real overlay MP4."""
+    """Run ``WspEgoEncoder`` on real lab JetBot recordings (``video.mkv`` or ``frames/*.jpg``) and save an overlay MP4."""
     rec_root = Path(recordings_dir)
     if not rec_root.exists():
         return None
-    run_dirs = sorted(p for p in rec_root.iterdir() if p.is_dir() and (p / "frames").is_dir())
+    run_dirs = sorted(
+        p for p in rec_root.iterdir()
+        if p.is_dir() and ((p / "video.mkv").exists() or (p / "video.mp4").exists() or (p / "frames").is_dir())
+    )
     if not run_dirs:
         return None
 
     encoder = encoder.to(device).eval()
     frames_out: list[np.ndarray] = []
     cam_w, cam_h = 320, 240
+    step = max(1, int(stride))
 
     for rdir in run_dirs:
-        jpgs = sorted((rdir / "frames").glob("*.jpg"))[:: max(1, stride)][:max_frames_per_run]
-        for jp in jpgs:
-            raw_rgb = np.asarray(Image.open(jp).convert("RGB"), dtype=np.uint8)
+        raw_frames: list[np.ndarray] = []
+        vid_path = (rdir / "video.mkv") if (rdir / "video.mkv").exists() else (rdir / "video.mp4")
+        if vid_path.exists():
+            reader = imageio.get_reader(str(vid_path))
+            try:
+                for idx, frm in enumerate(reader):
+                    if idx % step != 0:
+                        continue
+                    raw_frames.append(np.asarray(frm[..., :3], dtype=np.uint8))
+                    if len(raw_frames) >= max_frames_per_run:
+                        break
+            finally:
+                reader.close()
+        else:
+            jpgs = sorted((rdir / "frames").glob("*.jpg"))[::step][:max_frames_per_run]
+            raw_frames = [np.asarray(Image.open(jp).convert("RGB"), dtype=np.uint8) for jp in jpgs]
+
+        for raw_rgb in raw_frames:
             obs_128 = preprocess_real_frame(raw_rgb, encoder.img_w, encoder.img_h)
             pred = encoder.predict_frame(obs_128, device=device)
 

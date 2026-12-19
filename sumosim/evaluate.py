@@ -145,6 +145,27 @@ def _draw_bar(
     draw.text((x + 4, y - 13), label, fill=(215, 220, 230))
 
 
+def _bot_box_poly(
+    x: float,
+    y: float,
+    sa: float,
+    ca: float,
+    hx: float,
+    hy: float,
+    x_off: float,
+    to_px,
+) -> list[tuple[int, int]]:
+    """Oriented chassis+ram rectangle corners in pixel coordinates matching the WM's L4 box."""
+    # Rear corners at -hx + x_off, front wedge corners at +hx + x_off
+    local = [
+        (x_off + hx, hy),
+        (x_off + hx, -hy),
+        (x_off - hx, -hy),
+        (x_off - hx, hy),
+    ]
+    return [to_px(x + ca * lx - sa * ly, y + sa * lx + ca * ly) for lx, ly in local]
+
+
 def compose_diagnostic_frame(
     broadcast_frame: np.ndarray,
     controller: WspController,
@@ -152,10 +173,10 @@ def compose_diagnostic_frame(
     gt_state: np.ndarray | None = None,
     ring_radius: float = ARENA_RADIUS,
 ) -> np.ndarray:
-    """Attach a live 260 px WSP tactical telemetry panel (belief heatmap + planned path + online bars)."""
+    """Attach a live 320 px World-Model Mind panel (L4-boxes, ghost rollout, CEM paths, belief grid, motor spline)."""
     bh, bw, _ = broadcast_frame.shape
-    panel_w = 260
-    canvas = Image.new("RGB", (bw + panel_w, bh), (18, 20, 25))
+    panel_w = 320
+    canvas = Image.new("RGB", (bw + panel_w, bh), (16, 18, 23))
     canvas.paste(Image.fromarray(broadcast_frame), (0, 0))
     draw = ImageDraw.Draw(canvas)
 
@@ -164,49 +185,88 @@ def compose_diagnostic_frame(
     draw.rectangle([4, 4, 4 + cap_w, 22], fill=(0, 0, 0))
     draw.text((8, 8), caption, fill=(255, 255, 255))
 
-    # --- Top-down tactical map (240x240 inside right panel) ---
-    map_size = 240
-    ox = bw + (panel_w - map_size) // 2
-    oy = 10
-    cx = ox + map_size // 2
-    cy = oy + map_size // 2
-    scale = (map_size * 0.43) / ring_radius
+    # --- Top-down World-Model Arena Canvas (296x270) ---
+    map_w, map_h = 296, 266
+    ox = bw + (panel_w - map_w) // 2
+    oy = 8
+    cx = ox + map_w // 2
+    cy = oy + map_h // 2 + 6
+    scale = (min(map_w, map_h - 14) * 0.44) / ring_radius
 
     def to_px(wx: float, wy: float) -> tuple[int, int]:
-        # World +X = right, +Y = up on tactical map
         return int(round(cx + wx * scale)), int(round(cy - wy * scale))
 
-    draw.rectangle([ox, oy, ox + map_size, oy + map_size], fill=(24, 27, 33), outline=(60, 66, 78))
+    draw.rectangle([ox, oy, ox + map_w, oy + map_h], fill=(22, 25, 31), outline=(58, 65, 78))
+    draw.text((ox + 6, oy + 4), "WORLD MODEL (0.8s Plan + 2D Belief + L4 Boxes)", fill=(165, 220, 255))
 
-    # 2D Bayesian Belief Grid heatmap cells
+    # 1. 2D Bayesian Belief Grid heatmap cells
     grid = controller.observer.grid
     p_max = max(float(grid.prob.max()), 1e-6)
-    cell_r = max(3, int(round(0.52 * grid.cell_size * scale)))
+    cell_r = max(4, int(round(0.52 * grid.cell_size * scale)))
     for (gx, gy), prob in zip(grid.active_xy, grid.prob):
         inten = float(prob / p_max)
         if inten < 0.04:
             continue
         px, py = to_px(float(gx), float(gy))
-        r_c = int(round(40 + 215 * inten))
-        g_c = int(round(25 + 115 * (inten ** 1.3)))
-        b_c = int(round(28 + 20 * (1.0 - inten)))
+        r_c = int(round(36 + 210 * inten))
+        g_c = int(round(24 + 110 * (inten ** 1.3)))
+        b_c = int(round(28 + 18 * (1.0 - inten)))
         draw.rectangle([px - cell_r, py - cell_r, px + cell_r, py + cell_r], fill=(r_c, g_c, b_c))
 
-    # White arena circle
+    # 2. Safe inner margin (dashed-feel dark ring) & White Sumo Ring
     rr = int(round(ring_radius * scale))
-    draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(235, 235, 240), width=2)
+    rs = int(round((ring_radius - controller.planner.cfg.safe_margin) * scale))
+    draw.ellipse([cx - rs, cy - rs, cx + rs, cy + rs], outline=(55, 72, 82), width=1)
+    draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(238, 240, 245), width=2)
 
-    # Planned trajectories (Bot A cyan, Bot B predicted yellow)
-    traj_a = controller.planner.last_traj_a
-    traj_b = controller.planner.last_traj_b
-    if len(traj_a) > 1:
-        pts_a = [to_px(float(p[0]), float(p[1])) for p in traj_a]
-        draw.line(pts_a, fill=(55, 235, 245), width=2)
-    if len(traj_b) > 1:
-        pts_b = [to_px(float(p[0]), float(p[1])) for p in traj_b]
-        draw.line(pts_b, fill=(245, 210, 75), width=2)
+    wm = controller.planner.wm
+    hx, hy, x_off = wm.hx, wm.hy, wm.x_off
 
-    # Estimated states from observer
+    # 3. Stage-1 Halton CEM alternative candidate paths (faint blue-slate threads)
+    cem_trajs = controller.planner.last_cem_trajs_a
+    for m_idx in range(len(cem_trajs)):
+        pts = [to_px(float(p[0]), float(p[1])) for p in cem_trajs[m_idx]]
+        if len(pts) > 1:
+            draw.line(pts, fill=(65, 95, 130), width=1)
+
+    # 4. World-Model Planned Horizon Ghost Footprints (t = 4, 8, 12, 16 -> 0.2s .. 0.8s ahead)
+    st_plan = controller.planner.last_states
+    H = len(st_plan) - 1
+    if H >= 4:
+        for idx, (col_a, col_b) in zip(
+            (4, 8, 12, H),
+            (
+                ((40, 125, 135), (130, 105, 45)),
+                ((45, 160, 175), (165, 130, 50)),
+                ((50, 195, 215), (205, 160, 55)),
+                ((70, 240, 255), (250, 200, 70)),
+            ),
+        ):
+            sk = st_plan[idx]
+            poly_a = _bot_box_poly(float(sk[0]), float(sk[1]), float(sk[2]), float(sk[3]), hx, hy, x_off, to_px)
+            poly_b = _bot_box_poly(float(sk[7]), float(sk[8]), float(sk[9]), float(sk[10]), hx, hy, x_off, to_px)
+            draw.polygon(poly_a, outline=col_a)
+            draw.polygon(poly_b, outline=col_b)
+
+        # Planned trajectories: Bot A (bright cyan), Predicted Bot B (bright yellow)
+        pts_a = [to_px(float(p[0]), float(p[1])) for p in st_plan[:, 0:2]]
+        pts_b = [to_px(float(p[0]), float(p[1])) for p in st_plan[:, 7:9]]
+        draw.line(pts_a, fill=(65, 240, 255), width=2)
+        draw.line(pts_b, fill=(250, 210, 70), width=2)
+        # End-of-horizon dots
+        draw.ellipse([pts_a[-1][0] - 3, pts_a[-1][1] - 3, pts_a[-1][0] + 3, pts_a[-1][1] + 3], fill=(90, 250, 255))
+        draw.ellipse([pts_b[-1][0] - 3, pts_b[-1][1] - 3, pts_b[-1][0] + 3, pts_b[-1][1] + 3], fill=(255, 225, 80))
+
+        # Highlight predicted WM contact point if bots collide along horizon
+        dists = np.hypot(st_plan[:, 0] - st_plan[:, 7], st_plan[:, 1] - st_plan[:, 8])
+        min_k = int(np.argmin(dists))
+        if float(dists[min_k]) < (hx + wm.r_pad + 0.04):
+            mx = 0.5 * (float(st_plan[min_k, 0]) + float(st_plan[min_k, 7]))
+            my = 0.5 * (float(st_plan[min_k, 1]) + float(st_plan[min_k, 8]))
+            cpx, cpy = to_px(mx, my)
+            draw.ellipse([cpx - 6, cpy - 6, cpx + 6, cpy + 6], outline=(255, 110, 220), width=2)
+
+    # 5. Current Estimated Bot A & Bot B (solid oriented L4-boxes + FOV cone + velocity vectors)
     s = controller.observer.state
     ax, ay, sa, ca = float(s[0]), float(s[1]), float(s[2]), float(s[3])
     bx, by, sb, cb = float(s[7]), float(s[8]), float(s[9]), float(s[10])
@@ -216,64 +276,87 @@ def compose_diagnostic_frame(
     pax, pay = to_px(ax, ay)
     for sgn in (-1.0, 1.0):
         ang = yaw_a + sgn * grid.fov_half_rad
-        fx, fy = to_px(ax + 0.65 * math.cos(ang), ay + 0.65 * math.sin(ang))
-        draw.line([(pax, pay), (fx, fy)], fill=(75, 130, 95), width=1)
+        fx, fy = to_px(ax + 0.72 * math.cos(ang), ay + 0.72 * math.sin(ang))
+        draw.line([(pax, pay), (fx, fy)], fill=(75, 135, 95), width=1)
 
-    # Estimated Bot A (green arrow) & Bot B (red dot + heading)
-    tip_a = to_px(ax + 0.11 * ca, ay + 0.11 * sa)
-    left_a = to_px(ax - 0.06 * ca - 0.06 * sa, ay - 0.06 * sa + 0.06 * ca)
-    right_a = to_px(ax - 0.06 * ca + 0.06 * sa, ay - 0.06 * sa - 0.06 * ca)
-    draw.polygon([tip_a, left_a, right_a], fill=(70, 225, 105), outline=(255, 255, 255))
+    # Bot A solid L4-box (green) + front ram highlight
+    poly_a0 = _bot_box_poly(ax, ay, sa, ca, hx, hy, x_off, to_px)
+    draw.polygon(poly_a0, fill=(45, 185, 85), outline=(220, 255, 225))
+    draw.line([poly_a0[0], poly_a0[1]], fill=(160, 255, 175), width=3)  # front ram edge
 
+    # Tactile inferred external push-force arrow F_ext (bright magenta!) on Bot A
+    diag = controller.observer.diagnostics()
+    f_mag = float(diag.get("f_ext_mag", 0.0))
+    f_vis_thresh = 3.2 if controller.mode == "vision" else 1.5
+    if f_mag > f_vis_thresh:
+        fx_v, fy_v = float(diag["f_ext"][0]), float(diag["f_ext"][1])
+        arrow_len = min(0.42, 0.045 * f_mag)
+        ex, ey = to_px(ax + arrow_len * fx_v / f_mag, ay + arrow_len * fy_v / f_mag)
+        draw.line([(pax, pay), (ex, ey)], fill=(255, 65, 220), width=3)
+        draw.ellipse([ex - 3, ey - 3, ex + 3, ey + 3], fill=(255, 110, 240))
+
+    # Bot B solid L4-box (red) + front ram highlight + velocity vector
+    poly_b0 = _bot_box_poly(bx, by, sb, cb, hx, hy, x_off, to_px)
+    draw.polygon(poly_b0, fill=(215, 60, 55), outline=(255, 220, 220))
+    draw.line([poly_b0[0], poly_b0[1]], fill=(255, 210, 110), width=3)
     pbx, pby = to_px(bx, by)
-    draw.ellipse([pbx - 7, pby - 7, pbx + 7, pby + 7], fill=(240, 70, 65), outline=(255, 255, 255))
-    hbx, hby = to_px(bx + 0.13 * cb, by + 0.13 * sb)
-    draw.line([(pbx, pby), (hbx, hby)], fill=(255, 235, 120), width=2)
+    vbx, vby = to_px(bx + 0.25 * float(s[11]), by + 0.25 * float(s[12]))
+    draw.line([(pbx, pby), (vbx, vby)], fill=(255, 150, 80), width=2)
 
-    # Optional faint GT markers when running in GT/GT-FoV (same compass frame)
+    # Faint white GT ring when comparing in non-vision modes (same compass frame)
     if gt_state is not None and controller.mode != "vision":
         gbx, gby = to_px(float(gt_state[7]), float(gt_state[8]))
-        draw.ellipse([gbx - 10, gby - 10, gbx + 10, gby + 10], outline=(255, 255, 255), width=1)
+        draw.ellipse([gbx - 11, gby - 11, gbx + 11, gby + 11], outline=(240, 240, 240), width=1)
 
-    # --- Telemetry & Online Estimator Bars ---
-    diag = controller.observer.diagnostics()
-    ty = oy + map_size + 14
-    tx = bw + 14
-    bar_w = panel_w - 28
+    # Legend strip at bottom of arena canvas
+    draw.text((ox + 6, oy + map_h - 14), "Cyn:Plan  Yel:Opp  Mag:PushForce(F_ext)", fill=(175, 182, 195))
 
+    # --- Bottom Telemetry: Inferred Opponent Intent + Online WM Bars + Planned Motor Spline ---
+    ty = oy + map_h + 8
+    tx = bw + 12
+    bar_w = panel_w - 24
+
+    intent_col = (255, 100, 220) if diag.get("blind_hit") else (255, 220, 110)
+    draw.text((tx, ty), f"WM INTENT: {diag.get('opp_intent', '?')}", fill=intent_col)
+    ty += 14
     draw.text(
         (tx, ty),
-        f"MODE: {controller.mode.upper()} | enc={controller.last_enc_ms:.1f}ms plan={controller.last_plan_ms:.1f}ms",
+        f"{controller.mode.upper()} | enc={controller.last_enc_ms:.1f}ms plan={controller.last_plan_ms:.1f}ms | J={controller.planner.last_cost:+.1f}",
         fill=(180, 235, 255),
     )
-    ty += 26
-    _draw_bar(draw, tx, ty, bar_w, 10, diag["certainty"], (60, 200, 240), f"Belief Certainty: {diag['certainty']:.2f} (p_vis={diag['p_vis']:.2f})")
-    ty += 30
+    ty += 22
+    _draw_bar(draw, tx, ty, bar_w, 8, diag["certainty"], (60, 200, 240), f"Certainty: {diag['certainty']:.2f} (p_vis={diag['p_vis']:.2f})")
+    ty += 24
     _draw_bar(
-        draw, tx, ty, bar_w, 10,
+        draw, tx, ty, bar_w, 8,
         (diag["own_drive"] - 0.65) / 0.80,
         (80, 220, 120),
-        f"Online own_drive (batt/grip): {diag['own_drive']:.2f}x",
-    )
-    ty += 30
-    _draw_bar(
-        draw, tx, ty, bar_w, 10,
-        (diag["opp_resistance"] - 0.45) / 2.55,
-        (245, 110, 75),
-        f"Online opp_resistance (m_b/m_a): {diag['opp_resistance']:.2f}x",
-    )
-    ty += 30
-    _draw_bar(
-        draw, tx, ty, bar_w, 10,
-        diag["opp_charge"],
-        (245, 195, 65),
-        f"Online opp_charge={diag['opp_charge']:.2f} steer={diag['opp_steer']:.2f}",
+        f"WM own_drive: {diag['own_drive']:.2f}x | opp_res: {diag['opp_resistance']:.2f}x",
     )
     ty += 24
+    _draw_bar(
+        draw, tx, ty, bar_w, 8,
+        diag["opp_charge"],
+        (245, 195, 65),
+        f"WM opp_charge={diag['opp_charge']:.2f}  opp_steer={diag['opp_steer']:.2f}",
+    )
+
+    # Mini plot of planned motor duties u_L (green), u_R (cyan) over the next 0.80 s
     ul, ur = float(controller.last_action[0]), float(controller.last_action[1])
-    draw.text((tx, ty), f"Motor duty: L={ul:+.2f}  R={ur:+.2f}", fill=(225, 228, 235))
-    ty += 16
-    draw.text((tx, ty), f"EFE cost: {controller.planner.last_cost:+.2f}", fill=(180, 185, 195))
+    draw.text((tx, ty + 13), f"Planned u(0..0.8s): L={ul:+.2f}(grn) R={ur:+.2f}(cyn)", fill=(210, 215, 225))
+    plot_y = ty + 26
+    plot_h = max(40, bh - plot_y - 6)
+    draw.rectangle([tx, plot_y, tx + bar_w, plot_y + plot_h], fill=(24, 27, 34), outline=(58, 65, 78))
+    mid_y = plot_y + plot_h // 2
+    draw.line([(tx + 1, mid_y), (tx + bar_w - 1, mid_y)], fill=(55, 60, 72), width=1)
+    u_plan = controller.planner.last_u_plan
+    if len(u_plan) > 1:
+        xs = np.linspace(tx + 4, tx + bar_w - 4, len(u_plan))
+        amp = (plot_h - 10) * 0.5
+        pts_l = [(int(round(xs[i])), int(round(mid_y - float(u_plan[i, 0]) * amp))) for i in range(len(u_plan))]
+        pts_r = [(int(round(xs[i])), int(round(mid_y - float(u_plan[i, 1]) * amp))) for i in range(len(u_plan))]
+        draw.line(pts_l, fill=(90, 235, 120), width=2)
+        draw.line(pts_r, fill=(85, 215, 255), width=2)
 
     return np.asarray(canvas, dtype=np.uint8)
 
@@ -296,8 +379,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--opponent-strength", type=float, default=0.85, help="Scripted opponent strength")
     parser.add_argument("--img-width", type=int, default=128, help="Camera observation width")
     parser.add_argument("--img-height", type=int, default=96, help="Camera observation height")
-    parser.add_argument("--cem-samples", type=int, default=128, help="Stage 1 Halton CEM sample count")
-    parser.add_argument("--lbfgs-iters", type=int, default=10, help="Stage 2 BPTT L-BFGS iterations")
+    parser.add_argument("--cem-samples", type=int, default=96, help="Stage 1 Halton CEM sample count")
+    parser.add_argument("--lbfgs-iters", type=int, default=8, help="Stage 2 BPTT L-BFGS iterations")
     parser.add_argument("--no-randomize", action="store_true", help="Nominal robot and scene instead of randomized")
     parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel", help="Ring-out rule")
     parser.add_argument("--record-video", type=str, default=None, help="Output MP4 path with WSP diagnostic overlay")
