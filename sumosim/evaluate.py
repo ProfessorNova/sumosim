@@ -281,6 +281,14 @@ def compose_diagnostic_frame(
     draw.line([poly_a0[0], poly_a0[1]], fill=(160, 255, 175), width=3)  # front ram edge
 
     diag = controller.observer.diagnostics()
+    f_mag = float(diag.get("f_ext_mag", 0.0))
+    if diag.get("blind_hit") or f_mag > 3.5:
+        fx_v, fy_v = float(diag["f_ext"][0]), float(diag["f_ext"][1])
+        if f_mag > 1e-3:
+            arrow_len = min(0.40, 0.045 * f_mag)
+            ex, ey = to_px(ax + arrow_len * fx_v / f_mag, ay + arrow_len * fy_v / f_mag)
+            draw.line([(pax, pay), (ex, ey)], fill=(255, 65, 220), width=3)
+            draw.ellipse([ex - 3, ey - 3, ex + 3, ey + 3], fill=(255, 110, 240))
 
     # Bot B solid L4-box (red) + front ram highlight + velocity vector
     poly_b0 = _bot_box_poly(bx, by, sb, cb, hx, hy, x_off, to_px)
@@ -296,17 +304,18 @@ def compose_diagnostic_frame(
         draw.ellipse([gbx - 11, gby - 11, gbx + 11, gby + 11], outline=(240, 240, 240), width=1)
 
     # Legend strip at bottom of arena canvas
-    draw.text((ox + 6, oy + map_h - 14), "Cyn:OurPlan   Yel:PredOpp   Org:Belief", fill=(175, 182, 195))
+    draw.text((ox + 6, oy + map_h - 14), "Cyn:Plan  Yel:PredOpp  Mag:PushForce", fill=(175, 182, 195))
 
     # --- Bottom Telemetry: Live Runtime + 5 Online WM Scalars + Planned Motor Spline ---
     ty = oy + map_h + 10
     tx = bw + 12
     bar_w = panel_w - 24
 
+    tac_tag = " | PUSHED!" if diag.get("blind_hit") else ""
     draw.text(
         (tx, ty),
-        f"{controller.mode.upper()} | enc={controller.last_enc_ms:.1f}ms plan={controller.last_plan_ms:.1f}ms | J={controller.planner.last_cost:+.1f}",
-        fill=(180, 235, 255),
+        f"{controller.mode.upper()} | enc={controller.last_enc_ms:.1f}ms plan={controller.last_plan_ms:.1f}ms | J={controller.planner.last_cost:+.1f}{tac_tag}",
+        fill=(255, 110, 230) if diag.get("blind_hit") else (180, 235, 255),
     )
     ty += 24
     _draw_bar(draw, tx, ty, bar_w, 8, diag["certainty"], (60, 200, 240), f"Certainty: {diag['certainty']:.2f} (p_vis={diag['p_vis']:.2f})")

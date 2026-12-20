@@ -68,7 +68,7 @@ class CircularBeliefGrid:
         ring_radius: float = ARENA_RADIUS,
         grid_n: int = 13,
         fov_half_deg: float = 57.0,
-        diffuse: float = 0.16,
+        diffuse: float = 0.08,
         sigma_vis: float = 0.10,
         p_miss_fov: float = 0.16,
     ) -> None:
@@ -160,6 +160,16 @@ class CircularBeliefGrid:
         else:
             self.reset()
 
+    def update_tactile(self, bx_tac: float, by_tac: float, strength: float = 0.85, sigma_tac: float = 0.12) -> None:
+        """Bayesian tactile update from sustained free-space velocity deficit (localizes blind-spot pushes)."""
+        xy = self.active_xy
+        d2 = (xy[:, 0] - bx_tac) ** 2 + (xy[:, 1] - by_tac) ** 2
+        lik = float(np.clip(strength, 0.0, 1.0)) * np.exp(-0.5 * d2 / (sigma_tac ** 2)) + 0.06
+        p = self.prob * lik
+        s = float(p.sum())
+        if s > 1e-12:
+            self.prob = p / s
+
     def entropy_norm(self) -> float:
         """Normalized Shannon entropy in ``[0, 1]`` (0 = point mass, 1 = uniform uncertainty)."""
         p = np.maximum(self.prob, 1e-12)
@@ -204,6 +214,15 @@ class SumoBeliefObserver:
         self._stalemate_steps: int = 0
         self._resist_streak: int = 0
         self._ab_pos_hist: deque[tuple[float, float, float, float]] = deque(maxlen=10)
+        # Free-space 1-bot motor ODE velocity tracker [vx, vy, w] for tactile blind-spot push detection
+        self._vf_ode = np.zeros(3, dtype=np.float64)
+        self._tac_streak: int = 0
+        self._pin_streak: int = 0
+        self._pin_side: int = 0
+        self._ta_same_streak: int = 0
+        self._ta_last_sgn: int = 0
+        self.f_ext = np.zeros(2, dtype=np.float64)
+        self.blind_hit: bool = False
 
     def reset(self) -> None:
         self.state = np.zeros(STATE_DIM, dtype=np.float64)
@@ -223,6 +242,14 @@ class SumoBeliefObserver:
         self._stalemate_steps = 0
         self._resist_streak = 0
         self._ab_pos_hist.clear()
+        self._vf_ode.fill(0.0)
+        self._tac_streak = 0
+        self._pin_streak = 0
+        self._pin_side = 0
+        self._ta_same_streak = 0
+        self._ta_last_sgn = 0
+        self.f_ext.fill(0.0)
+        self.blind_hit = False
 
     def record_action(self, u_a: np.ndarray) -> None:
         """Push commanded motor duty ``[u_l, u_r]`` into the latency history buffer."""
@@ -255,6 +282,125 @@ class SumoBeliefObserver:
             own_grip=self.online.own_grip,
             opp_resistance=self.online.opp_resistance,
         )[0]
+
+    def _update_tactile_push(
+        self,
+        s_curr: np.ndarray,
+        trust_a: bool,
+        opp_visible: bool,
+        min_streak: int = 3,
+    ) -> np.ndarray:
+        """Detect sustained out-of-FOV pushes via a 1-bot free-space motor-ODE velocity residual.
+
+        Unlike 1-step acceleration deltas (which decay once the observer tracks the shoved speed),
+        comparing observed velocity against an independent free-space motor ODE stays large for
+        the entire duration of a push while ignoring battery/grip speed scaling & turn reversals.
+        """
+        self.blind_hit = False
+        p = self.wm
+        dt_s = p.dt / p.n_sub
+        u_eff = apply_latency_mix(self.u_hist[-2], self.u_hist[-1], p.latency_steps)
+        fa = 0.5 * (float(u_eff[0]) + float(u_eff[1]))
+        ta = 0.5 * (float(u_eff[1]) - float(u_eff[0]))
+        sa, ca = float(s_curr[2]), float(s_curr[3])
+        own_drv, own_grip = self.online.own_drive, self.online.own_grip
+        af_m = p.a_fwd_max * own_grip
+        al_m = p.a_lat_max * own_grip
+        wa_m = p.w_acc_max * own_grip
+
+        vx_f, vy_f, w_f = float(self._vf_ode[0]), float(self._vf_ode[1]), float(self._vf_ode[2])
+        for _ in range(p.n_sub):
+            vf = ca * vx_f + sa * vy_f
+            vl = -sa * vx_f + ca * vy_f
+            af = af_m * math.tanh(p.k_fwd * (own_drv * p.v_max * fa - vf) / af_m)
+            al = -al_m * math.tanh((p.k_lat * vl) / al_m)
+            vx_f += dt_s * (ca * af - sa * al)
+            vy_f += dt_s * (sa * af + ca * al)
+            w_f += dt_s * wa_m * math.tanh(p.k_yaw * (own_drv * p.w_max * ta - w_f) / wa_m)
+        self._vf_ode[:] = (vx_f, vy_f, w_f)
+
+        ta_sgn = 1 if ta > 0.42 else (-1 if ta < -0.42 else 0)
+        if ta_sgn != 0 and ta_sgn == self._ta_last_sgn:
+            self._ta_same_streak += 1
+        else:
+            self._ta_last_sgn = ta_sgn
+            self._ta_same_streak = 1 if ta_sgn != 0 else 0
+
+        if not trust_a:
+            self.f_ext *= 0.75
+            self._tac_streak = 0
+            self._pin_streak = 0
+            return s_curr
+
+        dvx = float(s_curr[4]) - vx_f
+        dvy = float(s_curr[5]) - vy_f
+        dv_fwd = ca * dvx + sa * dvy
+        dv_lat = -sa * dvx + ca * dvy
+        dv_mag = math.hypot(dvx, dvy)
+        vf_obs = ca * float(s_curr[4]) + sa * float(s_curr[5])
+        vf_free = ca * vx_f + sa * vy_f
+        self.f_ext[0] = 0.55 * self.f_ext[0] + 0.45 * (dvx * 12.0)
+        self.f_ext[1] = 0.55 * self.f_ext[1] + 0.45 * (dvy * 12.0)
+
+        if opp_visible:
+            self._tac_streak = 0
+            self._pin_streak = 0
+            return s_curr
+
+        # Physical push signatures immune to battery/friction scaling, alpha-beta lag, and turn reversals
+        lat_push = (abs(float(s_curr[6])) < 2.8) and (abs(dv_lat) > 0.32)
+        stall_push = (abs(vf_free) > 0.52) and (vf_obs * (1.0 if vf_free > 0.0 else -1.0) < 0.22 * abs(vf_free)) and (abs(dv_fwd) > 0.50)
+        idle_push = (abs(vf_free) < 0.25) and (abs(float(s_curr[6])) < 2.8) and (dv_mag > 0.35)
+        if lat_push or stall_push or idle_push:
+            self._tac_streak += 1
+        else:
+            self._tac_streak = max(0, self._tac_streak - 1)
+
+        r_a = math.hypot(float(s_curr[0]), float(s_curr[1]))
+        pin_cand = 0
+        if (r_a > 0.16 or min_streak == 1) and self._ta_same_streak >= (4 if min_streak > 1 else 2) and abs(w_f) > 4.0 and abs(fa) < 0.60:
+            sgn_w = 1 if w_f > 0.0 else -1
+            if float(s_curr[6]) * sgn_w < 0.25 * abs(w_f):
+                pin_cand = sgn_w
+        if pin_cand != 0:
+            if pin_cand == self._pin_side:
+                self._pin_streak += 1
+            else:
+                self._pin_side = pin_cand
+                self._pin_streak = 1
+        else:
+            self._pin_streak = max(0, self._pin_streak - 1)
+
+        bx_tac = by_tac = push_yaw = None
+        if self._tac_streak >= min_streak and dv_mag > 0.25:
+            ux, uy = dvx / dv_mag, dvy / dv_mag
+            bx_tac = float(s_curr[0]) - 0.21 * ux
+            by_tac = float(s_curr[1]) - 0.21 * uy
+            push_yaw = math.atan2(uy, ux)
+        elif self._pin_streak >= min_streak and self._pin_side != 0:
+            sgn = float(self._pin_side)
+            fx_s, fy_s = -sgn * sa, sgn * ca
+            bx_tac = float(s_curr[0]) + 0.21 * fx_s + 0.03 * ca
+            by_tac = float(s_curr[1]) + 0.21 * fy_s + 0.03 * sa
+            push_yaw = math.atan2(-fy_s, -fx_s)
+
+        if bx_tac is not None and by_tac is not None and push_yaw is not None:
+            self.blind_hit = True
+            r_t = math.hypot(bx_tac, by_tac)
+            if r_t > self.ring_radius + 0.05:
+                sc = (self.ring_radius + 0.05) / r_t
+                bx_tac *= sc
+                by_tac *= sc
+            self.grid.update_tactile(bx_tac, by_tac)
+            s_curr = s_curr.copy()
+            s_curr[7] = 0.30 * s_curr[7] + 0.70 * bx_tac
+            s_curr[8] = 0.30 * s_curr[8] + 0.70 * by_tac
+            s_curr[9] = math.sin(push_yaw)
+            s_curr[10] = math.cos(push_yaw)
+            s_curr[11] = 0.45 * s_curr[11] + 0.55 * s_curr[4]
+            s_curr[12] = 0.45 * s_curr[12] + 0.55 * s_curr[5]
+            self.online.opp_charge = float(min(0.95, 0.78 * self.online.opp_charge + 0.22 * 0.90))
+        return s_curr
 
     def _update_online_estimators(
         self,
@@ -573,6 +719,7 @@ class SumoBeliefObserver:
             dtype=np.float64,
         )
         self._update_online_estimators(s_prev, s_pred, s_new, trust_a=(p_ring > 0.45), trust_b=trust_b, vision_mode=True)
+        s_new = self._update_tactile_push(s_new, trust_a=(p_ring > 0.55), opp_visible=(p_vis >= 0.5), min_streak=4)
 
         self.state = s_new
         self._prev_a_xy = np.array([ax, ay], dtype=np.float64)
@@ -593,6 +740,7 @@ class SumoBeliefObserver:
             self._prev_yaw_a = yaw_a
             self._prev_yaw_b = math.atan2(s_gt[9], s_gt[10])
             self._a_pos_hist.append(s_gt[:2].copy())
+            self._vf_ode[:] = s_gt[4:7]
             self._steps_since_vis = 0
             self._last_p_vis = 1.0
             self._initialized = True
@@ -616,6 +764,7 @@ class SumoBeliefObserver:
             self._last_p_vis = 1.0
             self.state = s_gt.copy()
             self._update_online_estimators(s_prev, s_pred, s_gt, trust_a=True, trust_b=True)
+            self._update_tactile_push(self.state, trust_a=True, opp_visible=True, min_streak=1)
         else:
             self.grid.update(s_gt[0], s_gt[1], yaw_a, 0.0, None, None)
             self._steps_since_vis += 1
@@ -628,7 +777,7 @@ class SumoBeliefObserver:
             s_mix[9:11] = s_pred[9:11]
             s_mix[11:14] = s_pred[11:14] * 0.88
             self._update_online_estimators(s_prev, s_pred, s_mix, trust_a=True, trust_b=False)
-            self.state = s_mix
+            self.state = self._update_tactile_push(s_mix, trust_a=True, opp_visible=False, min_streak=1)
 
         self._prev_a_xy = self.state[:2].copy()
         self._prev_yaw_a = math.atan2(self.state[2], self.state[3])
@@ -649,4 +798,7 @@ class SumoBeliefObserver:
             "opp_charge": self.online.opp_charge,
             "opp_steer": self.online.opp_steer,
             "stalemate_steps": self._stalemate_steps,
+            "f_ext": self.f_ext.copy(),
+            "f_ext_mag": float(math.hypot(self.f_ext[0], self.f_ext[1])),
+            "blind_hit": self.blind_hit,
         }

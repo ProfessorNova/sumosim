@@ -347,11 +347,21 @@ def test_wsp_observer_no_orbit_hallucination_and_edge_floor() -> None:
         cx_ego=-0.35, cy_ego=0.0, p_ring=0.98, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
     )
     obs.update_from_ego(ego_pinned)
-    for _ in range(8):
+    for _ in range(10):
         obs.record_action(np.array([-0.9, 0.9], dtype=np.float64))
         s = obs.update_from_ego(ego_pinned)
+    diag = obs.diagnostics()
     assert abs(s[6]) < 2.5, f"Hallucinated spin while pinned: ava={s[6]:.2f}"
     assert np.hypot(s[4], s[5]) < 0.35, f"Hallucinated orbit velocity while pinned: v={s[4:6]}"
+    assert diag["blind_hit"] is True and s[8] - s[1] > 0.12, f"Expected tactile LEFT flank localization, got dy={s[8]-s[1]:.3f}"
+
+    # 1b. Tactile rear push localization via free-space motor-ODE deficit (opponent unseen behind us at -X)
+    obs_tac = SumoBeliefObserver()
+    obs_tac.reset()
+    obs_tac.update_from_gt(np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,  -0.30, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), simulate_fov=True)
+    obs_tac.record_action(np.array([0.0, 0.0]))
+    s_shoved = obs_tac.update_from_gt(np.array([0.02, 0.0, 0.0, 1.0, 0.45, 0.0, 0.0,  -0.25, 0.0, 0.0, 1.0, 0.45, 0.0, 0.0]), simulate_fov=True)
+    assert obs_tac.blind_hit is True and s_shoved[7] < 0.0
 
     # 2. Straight stalled push parallel to ring edge (c_ego constant, fa=+1, ta=0) must NOT orbit around the ring!
     obs2 = SumoBeliefObserver()

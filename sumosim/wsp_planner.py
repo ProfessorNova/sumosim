@@ -96,14 +96,14 @@ class PlannerConfig:
     # Unified EFE weights
     w_self_out: float = 340.0      # smooth CBF wall against self ring-out
     w_self_edge: float = 2.0       # steady inner-arena pull beyond r > 0.48
-    w_search_center: float = 16.0  # uncertainty-weighted center-seeking toward (0, 0)
+    w_search_center: float = 14.0  # uncertainty-weighted center-seeking toward (0, 0)
     w_pin: float = 16.0            # anti-pinning penalty when pushed near our edge
     w_opp_out: float = 15.0        # primary Sumo objective: push opponent outward (r_b)
     w_opp_ring: float = 32.0       # steep bonus as opponent nears/crosses white ring
-    w_approach: float = 3.2        # approach to optimal center-side attack point
-    w_face: float = 0.48           # nose-first alignment (keeps ram & 125-deg camera on opponent)
+    w_approach: float = 4.6        # decisive direct charge straight into opponent
+    w_face: float = 2.2            # strong nose-first lock (keeps ram & 125-deg camera on opponent)
     w_epistemic: float = 10.5      # Active Inference: camera-cone overlap over 2D belief grid
-    w_du: float = 0.03             # action smoothness
+    w_du: float = 0.16             # action smoothness (prevents left-right oscillation)
     epi_steps: tuple[int, ...] = (3, 7, 11, 15)
 
 
@@ -134,6 +134,21 @@ class WspSumoPlanner:
         # Deterministic low-discrepancy Halton samples in [-1.7, +1.7]
         halton = _halton_sequence(self.cfg.cem_samples, K * 2)
         self._halton_z = np.clip((halton - 0.5) * 3.4, -2.0, 2.0)
+
+        # 7 irreducible diff-drive basis primitives (10D Halton alone rarely samples clean full-throttle straight/pivot)
+        basis = np.array(
+            [
+                [[1.8, 1.8], [1.8, 1.8], [1.8, 1.8], [1.8, 1.8], [1.8, 1.8]],          # full straight charge
+                [[-1.4, 1.4], [1.2, 1.8], [1.8, 1.8], [1.8, 1.8], [1.8, 1.8]],         # pivot left -> charge
+                [[1.4, -1.4], [1.8, 1.2], [1.8, 1.8], [1.8, 1.8], [1.8, 1.8]],         # pivot right -> charge
+                [[-1.0, 1.0], [-1.0, 1.0], [-1.0, 1.0], [-0.9, 0.9], [-0.8, 0.8]],     # steady CCW search spin
+                [[1.0, -1.0], [1.0, -1.0], [1.0, -1.0], [0.9, -0.9], [0.8, -0.8]],     # steady CW search spin
+                [[-1.6, -0.4], [-1.0, 1.2], [1.6, 1.6], [1.8, 1.8], [1.8, 1.8]],       # edge reverse-escape left
+                [[-0.4, -1.6], [1.2, -1.0], [1.6, 1.6], [1.8, 1.8], [1.8, 1.8]],       # edge reverse-escape right
+            ],
+            dtype=np.float64,
+        )
+        self._basis_seeds = basis if K == 5 else basis[:, np.round(np.linspace(0, 4, K)).astype(int), :]
 
         # Temporal emphasis across the 0.80 s horizon
         tw = np.linspace(0.60, 1.30, H, dtype=np.float64)
@@ -251,16 +266,11 @@ class WspSumoPlanner:
             pen_pin_edge = _softplus_arr(10.0 * (ra - 0.44)) / 10.0
             j_pin = cfg.w_pin * pen_pin_out * pen_pin_edge
 
-            rb_s = np.sqrt(bx * bx + by * by + 0.04)
-            px_atk = bx - 0.15 * (bx / rb_s)
-            py_atk = by - 0.15 * (by / rb_s)
-            d_atk = np.sqrt((ax - px_atk) ** 2 + (ay - py_atk) ** 2 + 0.01)
-
             dab_x = bx - ax
             dab_y = by - ay
             d_ab = np.sqrt(dab_x * dab_x + dab_y * dab_y + 0.01)
             cos_face = (ca * dab_x + sa * dab_y) / d_ab
-            j_prag = cert * (j_push + j_pin + self._app_ramp[k] * (cfg.w_approach * d_atk + cfg.w_face * (1.0 - cos_face)))
+            j_prag = cert * (j_push + j_pin + self._app_ramp[k] * cfg.w_approach * d_ab + cfg.w_face * (1.0 - cos_face))
 
             # 3. Epistemic Active-Inference camera-cone overlap
             j_epi = 0.0
@@ -662,19 +672,12 @@ class WspSumoPlanner:
             sig_pe = _sigmoid_s(z_pe)
             j_pin = cfg.w_pin * pen_po * pen_pe
 
-            rb_s = math.sqrt(bx * bx + by * by + 0.04)
-            px_atk = bx - 0.15 * (bx / rb_s)
-            py_atk = by - 0.15 * (by / rb_s)
-            ex_atk = ax - px_atk
-            ey_atk = ay - py_atk
-            d_atk = math.sqrt(ex_atk * ex_atk + ey_atk * ey_atk + 0.01)
-
             dab_x = bx - ax
             dab_y = by - ay
             d_ab = math.sqrt(dab_x * dab_x + dab_y * dab_y + 0.01)
             cos_face = (ca * dab_x + sa * dab_y) / d_ab
             ar = float(self._app_ramp[k])
-            j_prag = cert * (j_push + j_pin + ar * (cfg.w_approach * d_atk + cfg.w_face * (1.0 - cos_face)))
+            j_prag = cert * (j_push + j_pin + ar * cfg.w_approach * d_ab + cfg.w_face * (1.0 - cos_face))
 
             epi_cache = None
             j_epi = 0.0
@@ -700,7 +703,7 @@ class WspSumoPlanner:
                 cost_cache = (
                     ax, ay, sa, ca, avx, avy, bx, by, ra, v_out, sig_vo, pen_out, sig_out, pen_ed, sig_ed,
                     rb, sig_br, dom_s, dom, j_push_raw, pen_po, sig_po, pen_pe, sig_pe,
-                    rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
+                    dab_x, dab_y, d_ab, cos_face,
                     epi_cache, du_l, du_r,
                 )
                 step_tape.append((opp_cache, sub_caches, cost_cache))
@@ -724,7 +727,7 @@ class WspSumoPlanner:
             (
                 ax_e, ay_e, sa_e, ca_e, avx_e, avy_e, bx_e, by_e, ra, v_out, sig_vo, pen_out, sig_out, pen_ed, sig_ed,
                 rb, sig_br, dom_s, dom, j_push_raw, pen_po, sig_po, pen_pe, sig_pe,
-                rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
+                dab_x, dab_y, d_ab, cos_face,
                 epi_cache, du_l, du_r,
             ) = cost_cache
             tw = float(self._tw[k])
@@ -767,24 +770,13 @@ class WspSumoPlanner:
                 g_bx += g_rb_tot * (bx_e / rb)
                 g_by += g_rb_tot * (by_e / rb)
 
-                g_datk = cfg.w_approach * ar * ctw
-                g_ex = g_datk * (ex_atk / d_atk)
-                g_ey = g_datk * (ey_atk / d_atk)
-                g_ax += g_ex
-                g_ay += g_ey
-                g_px = -g_ex
-                g_py = -g_ey
-                inv_rbs = 1.0 / rb_s
-                inv_rbs3 = inv_rbs * inv_rbs * inv_rbs
-                g_bx += (1.0 - 0.15 * (inv_rbs - bx_e * bx_e * inv_rbs3)) * g_px + (0.15 * bx_e * by_e * inv_rbs3) * g_py
-                g_by += (0.15 * bx_e * by_e * inv_rbs3) * g_px + (1.0 - 0.15 * (inv_rbs - by_e * by_e * inv_rbs3)) * g_py
-
-                g_cf = -cfg.w_face * ar * ctw
                 inv_dab = 1.0 / d_ab
+                g_dab_dist = cfg.w_approach * ar * ctw * inv_dab
+                g_cf = -cfg.w_face * ctw
                 g_ca += g_cf * (dab_x * inv_dab)
                 g_sa += g_cf * (dab_y * inv_dab)
-                g_dabx = g_cf * ((ca_e - cos_face * dab_x * inv_dab) * inv_dab)
-                g_daby = g_cf * ((sa_e - cos_face * dab_y * inv_dab) * inv_dab)
+                g_dabx = g_dab_dist * dab_x + g_cf * ((ca_e - cos_face * dab_x * inv_dab) * inv_dab)
+                g_daby = g_dab_dist * dab_y + g_cf * ((sa_e - cos_face * dab_y * inv_dab) * inv_dab)
                 g_bx += g_dabx
                 g_by += g_daby
                 g_ax -= g_dabx
@@ -992,8 +984,10 @@ class WspSumoPlanner:
 
         for it in range(self.cfg.cem_iters):
             z_rand = np.clip(mean[None, :] + std[None, :] * self._halton_z, -2.5, 2.5).reshape(n_halton, K, 2)
-            anchor = self._z_warm[None, :, :] if it == 0 else best_z.reshape(1, K, 2)
-            cand = np.concatenate([anchor, z_rand], axis=0)
+            if it == 0:
+                cand = np.concatenate([self._z_warm[None, :, :], self._basis_seeds, z_rand], axis=0)
+            else:
+                cand = np.concatenate([best_z.reshape(1, K, 2), z_rand], axis=0)
             costs = self._eval_batch(s0, cand, u_prev2, u_prev1, a_hist2, a_hist1, online, cert, grid_xy, grid_p)
             order = np.argsort(costs)
             if float(costs[order[0]]) < best_c:
