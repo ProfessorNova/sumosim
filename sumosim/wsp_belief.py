@@ -847,10 +847,15 @@ class SumoBeliefObserver:
             ava = (1.0 - beta_w) * ava + beta_w * wa_m
         else:
             ax, ay = ax_p, ay_p
+            r_p = math.hypot(ax, ay)
+            if r_p > self.ring_radius + 0.15:
+                sc_cap = (self.ring_radius + 0.15) / r_p
+                ax *= sc_cap
+                ay *= sc_cap
+                r_p = self.ring_radius + 0.15
             ca, sa = math.cos(yaw_a), math.sin(yaw_a)
             # Negative ring info: if the white ring vanished while away from center facing outward,
             # the white line just passed underneath our front bumper (r >= 0.66 m) -> inflate r_a so CBF brakes NOW!
-            r_p = math.hypot(ax, ay)
             facing_out = (ax * ca + ay * sa) / max(r_p, 1e-4)
             if p_ring < 0.50 and r_p > 0.44 and facing_out > 0.25 and p_vis < 0.5:
                 r_floor = max(r_p, 0.69)

@@ -97,13 +97,13 @@ class PlannerConfig:
     # Unified EFE weights
     w_self_out: float = 340.0      # hard smooth CBF wall against self ring-out (always dominates j_unjam near edge!)
     w_self_edge: float = 2.0       # steady inner-arena pull beyond r > 0.48
-    w_search_center: float = 18.0  # uncertainty-weighted center-seeking: return toward (0,0) when opponent is unknown!
+    w_search_center: float = 16.0  # uncertainty-weighted center-seeking: return toward (0,0) when opponent is unknown!
     w_pin: float = 16.0            # anti-pinning penalty only when pinned near our edge (r_a > 0.44 & r_a > r_b)
     w_opp_out: float = 15.0        # primary Sumo objective: push opponent outward (r_b)
     w_opp_ring: float = 32.0       # steep bonus as opponent nears/crosses white ring
     w_approach: float = 3.2        # decisive approach to optimal center-side attack point
     w_face: float = 0.48           # nose-first alignment (keeps ram & 125-deg camera on opponent)
-    w_epistemic: float = 9.5       # Active Inference: camera cone overlap over 2D belief grid
+    w_epistemic: float = 10.5      # Active Inference: camera cone overlap over 2D belief grid
     w_du: float = 0.03             # action smoothness
     w_u: float = 0.006             # tiny effort tie-breaker
     epi_steps: tuple[int, ...] = (3, 7, 11, 15)
