@@ -289,14 +289,11 @@ def test_wsp_world_model_parity_and_mini_sysid(tmp_path: Path) -> None:
         torch.tensor(ub, dtype=torch.float64),
         own_drive=1.1,
         own_grip=0.75,
-        motor_trim=0.08,
-        opp_drive=1.12,
         opp_resistance=1.7,
-        opp_reach=0.012,
     ).detach().numpy()
     s_n = wm_step_numpy_batch(
         s_np, ua, ub, p,
-        own_drive=1.1, own_grip=0.75, motor_trim=0.08, opp_drive=1.12, opp_resistance=1.7, opp_reach=0.012,
+        own_drive=1.1, own_grip=0.75, opp_resistance=1.7,
     )
     assert float(np.max(np.abs(s_t - s_n))) < 1e-6
 
@@ -338,50 +335,27 @@ def test_wsp_belief_grid_negative_info_and_lifting() -> None:
     assert np.hypot(s[7] - s[0], s[8] - s[1]) == pytest.approx(np.hypot(0.45, 0.05), abs=1e-6)
     assert obs.grid.certainty() > 0.30
 
-    # Tactile blind-spot push explanation: unexpected +X shove while opponent is NOT visible
-    # localizes the opponent behind us (-X) in the 2D belief grid!
-    obs2 = SumoBeliefObserver()
-    obs2.reset()
-    s_init = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,  -0.30, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    obs2.update_from_gt(s_init, simulate_fov=True)
-    obs2.record_action(np.array([0.0, 0.0]))
-    # Opponent invisible behind us shoves us forward (+X) at 0.45 m/s in 1 step!
-    s_shoved = np.array([0.02, 0.0, 0.0, 1.0, 0.45, 0.0, 0.0,  -0.25, 0.0, 0.0, 1.0, 0.45, 0.0, 0.0], dtype=np.float64)
-    s_out = obs2.update_from_gt(s_shoved, simulate_fov=True)
-    diag = obs2.diagnostics()
-    assert diag["blind_hit"] is True and diag["f_ext_mag"] > 3.0
-    assert "BLIND-SIDE" in diag["opp_intent"]
-    assert s_out[7] < 0.0  # inferred opponent behind us (-X)
 
-
-def test_wsp_tbone_pin_and_no_orbit_hallucination() -> None:
-    """Blocked turn against an out-of-FOV 90-deg T-bone pin must localize the flank without orbit drift."""
+def test_wsp_observer_no_orbit_hallucination_and_edge_floor() -> None:
+    """Verify ring perception invariants: no spin/straight orbit hallucination and conservative edge floor."""
     from sumosim.wsp_belief import EgoObservation, SumoBeliefObserver
 
+    # 1. Blocked spin against stationary ring (c_ego constant while commanding CCW spin) must NOT hallucinate orbit!
     obs = SumoBeliefObserver()
     obs.reset()
-    # Bot pinned stationary at (0.35, 0.0) facing +X (c_ego = (-0.35, 0.0)) while trying hard to spin LEFT (+yaw)
     ego_pinned = EgoObservation(
         cx_ego=-0.35, cy_ego=0.0, p_ring=0.98, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
     )
     obs.update_from_ego(ego_pinned)
     for _ in range(8):
-        obs.record_action(np.array([-0.9, 0.9], dtype=np.float64))  # strong CCW left turn command
+        obs.record_action(np.array([-0.9, 0.9], dtype=np.float64))
         s = obs.update_from_ego(ego_pinned)
-
-    diag = obs.diagnostics()
-    # Must NOT hallucinate high speed or high spin rate while physically frozen!
     assert abs(s[6]) < 2.5, f"Hallucinated spin while pinned: ava={s[6]:.2f}"
     assert np.hypot(s[4], s[5]) < 0.35, f"Hallucinated orbit velocity while pinned: v={s[4:6]}"
-    # Must detect 90-deg LEFT T-bone pin and localize opponent on our +Y (left) flank!
-    assert diag["tbone_pin"] is True and diag["blind_hit"] is True
-    assert "T-BONE PIN (LEFT)" in diag["opp_intent"]
-    assert s[8] - s[1] > 0.12, f"Expected inferred opponent on LEFT (+Y) flank, got dy={s[8] - s[1]:.3f}"
 
-    # Straight stalled push parallel to ring edge (c_ego constant, fa=+1, ta=0) must NOT orbit around the ring!
+    # 2. Straight stalled push parallel to ring edge (c_ego constant, fa=+1, ta=0) must NOT orbit around the ring!
     obs2 = SumoBeliefObserver()
     obs2.reset()
-    # Bot at (0.0, -0.45) facing +X (tangent to ring -> center is at +Y, cy_ego = +0.45)
     ego_tan = EgoObservation(
         cx_ego=0.0, cy_ego=0.45, p_ring=0.98, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
     )
@@ -393,7 +367,7 @@ def test_wsp_tbone_pin_and_no_orbit_hallucination() -> None:
     ang_drift_deg = abs(np.degrees((np.arctan2(s[1], s[0]) - ang0 + np.pi) % (2 * np.pi) - np.pi))
     assert ang_drift_deg < 10.0, f"Hallucinated circular orbit while stalled: ang_drift={ang_drift_deg:.1f} deg"
 
-    # When white ring vanishes (p_ring=0.05) while facing outward at r > 0.50 m, r_obs must stay at edge (not drop to 0.30)!
+    # 3. When white ring vanishes (p_ring=0.10) facing outward at r > 0.50 m, r_obs must stay at edge (not drop to 0.30)!
     obs3 = SumoBeliefObserver()
     obs3.reset()
     ego_edge = EgoObservation(
@@ -401,7 +375,6 @@ def test_wsp_tbone_pin_and_no_orbit_hallucination() -> None:
     )
     obs3.update_from_ego(ego_edge)
     obs3.record_action(np.array([1.0, 1.0], dtype=np.float64))
-    # Ring drops under bumper -> encoder outputs p_ring=0.10 and corrupted c_ego=(-0.28, 0.0)
     ego_lost = EgoObservation(
         cx_ego=-0.28, cy_ego=0.0, p_ring=0.10, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
     )

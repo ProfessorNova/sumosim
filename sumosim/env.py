@@ -196,7 +196,6 @@ class JetBotSumoEnv(gym.Env):
         render_height: int = 480,
         show_camera_insets: bool = True,
         cast_shadows: bool = False,
-        stationary_prob: float = 0.0,
         room_layout: RoomLayout | str | Path | None = None,
     ) -> None:
         super().__init__()
@@ -259,16 +258,11 @@ class JetBotSumoEnv(gym.Env):
         self.observation_space = spaces.Box(low=0, high=255, shape=(self.img_height, self.img_width, 3), dtype=np.uint8)
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
 
-        self._opponent: OpponentController
-        if opponent_controller is not None:
-            self._opponent = opponent_controller
-        else:
-            self._opponent = self._make_opponent(opponent_mode, opponent_strength)
-        # share of episodes in which the opponent just stands, whatever the controller is (self-play:
-        # the policy must still win against a passive opponent instead of relying on its reactions)
-        self.stationary_prob = float(stationary_prob)
-        self._stationary = StationaryOpponent()
-        self._episode_opponent: OpponentController = self._opponent
+        self._opponent: OpponentController = (
+            opponent_controller
+            if opponent_controller is not None
+            else self._make_opponent(opponent_mode, opponent_strength)
+        )
         self._last_in_contact = False
         self._ring_pts = self._build_ring_sample_points()
 
@@ -384,22 +378,12 @@ class JetBotSumoEnv(gym.Env):
     def set_opponent(self, controller: OpponentController) -> None:
         """Replace the opponent controller dynamically."""
         self._opponent = controller
-        self._episode_opponent = controller
         self._opponent.reset(self.np_random)
-
-    def set_stationary_prob(self, prob: float) -> None:
-        """Share of the following episodes with a standing opponent instead of the controller."""
-        self.stationary_prob = float(prob)
 
     def _opponent_is_stationary(self) -> bool:
         """Whether this episode's opponent just stands (also the idle pick of a mixed opponent)."""
-        opp = self._episode_opponent
-        opp = getattr(opp, "current", opp)
+        opp = getattr(self._opponent, "current", self._opponent)
         return isinstance(opp, StationaryOpponent)
-
-    def set_opponent_mode(self, mode: str, strength: float = 0.85) -> None:
-        """Switch opponent to one of the built-in heuristic modes."""
-        self.set_opponent(self._make_opponent(mode, strength))
 
     def load_opponent_model(
         self,
@@ -929,11 +913,6 @@ class JetBotSumoEnv(gym.Env):
     def _is_out(self, prefix: str, state: BotState) -> bool:
         return bool(self.out_radius(prefix) > self.ring_radius or state.up_z < 0.30)
 
-    # kept for callers of the previous version
-    def _is_ring_out(self, state: BotState) -> bool:
-        prefix = "bot_a" if np.allclose(state.pos, self.data.xpos[self._body["bot_a"]]) else "bot_b"
-        return self._is_out(prefix, state)
-
     def _bots_in_contact(self) -> bool:
         for i in range(self.data.ncon):
             c = self.data.contact[i]
@@ -962,14 +941,6 @@ class JetBotSumoEnv(gym.Env):
         raw = self._render_pinhole(prefix)
         yaw_rate = float(self.data.cvel[self._body[prefix], 2])
         return self._fish[prefix].process(raw, yaw_rate, self.np_random, effects=self.camera_effects)
-
-    def _render_camera(self, camera_name: str) -> np.ndarray:
-        return self._observe(camera_name.replace("_cam", ""))
-
-    def get_opponent_obs(self) -> np.ndarray:
-        """Render and return the current camera observation of ``bot_b``."""
-        self._last_obs_b = self._observe("bot_b")
-        return self._last_obs_b
 
     def camera_view(self, prefix: str = "bot_a", width: int = 320, height: int = 240, effects: bool = True) -> np.ndarray:
         """Larger fisheye image of a bot camera, for looking at (not used for observations)."""
@@ -1059,9 +1030,7 @@ class JetBotSumoEnv(gym.Env):
         for _ in range(5):
             mujoco.mj_step(self.model, self.data)
 
-        stationary = self.stationary_prob > 0 and rng.random() < self.stationary_prob
-        self._episode_opponent = self._stationary if stationary else self._opponent
-        self._episode_opponent.reset(self.np_random)
+        self._opponent.reset(self.np_random)
         self._last_in_contact = False
 
         state_a = self._get_bot_state(self._bot_a_body_id)
@@ -1070,7 +1039,7 @@ class JetBotSumoEnv(gym.Env):
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
-        self._last_obs_b = self._observe("bot_b") if self._episode_opponent.uses_camera else None
+        self._last_obs_b = self._observe("bot_b") if self._opponent.uses_camera else None
 
         info = {
             "ego_pos": state_a.pos.copy(),
@@ -1088,10 +1057,10 @@ class JetBotSumoEnv(gym.Env):
         state_b_pre = self._get_bot_state(self._bot_b_body_id)
 
         opp_obs = self._last_obs_b
-        if self._episode_opponent.uses_camera and opp_obs is None:
+        if self._opponent.uses_camera and opp_obs is None:
             opp_obs = self._observe("bot_b")
 
-        action_b = self._episode_opponent.act(
+        action_b = self._opponent.act(
             obs=opp_obs,
             own_state=state_b_pre,
             target_state=state_a_pre,
@@ -1160,7 +1129,7 @@ class JetBotSumoEnv(gym.Env):
 
         obs_a = self._observe("bot_a")
         self._last_obs_a = obs_a
-        self._last_obs_b = self._observe("bot_b") if self._episode_opponent.uses_camera else None
+        self._last_obs_b = self._observe("bot_b") if self._opponent.uses_camera else None
 
         info = {
             "ego_pos": state_a.pos.copy(),

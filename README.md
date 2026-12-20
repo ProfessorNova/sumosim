@@ -3,10 +3,10 @@
 Ein **MuJoCo**-Simulator + **World-Space Planning (WSP)**-Stack für 1v1-Robot-Sumo: unser **JetBot Nano** mit 3D-gedruckter Ramme gegen wechselnde Gegner in einem Nachbau der **echten Arena** (weiße Linie auf glänzendem Laborboden).
 
 Statt instabilem End-to-End-PPO nutzt der Bot eine modulare, echtzeitfähige WSP-Pipeline für den **Jetson Nano (20 Hz, Kamera-only)**:
-1. **Ego-Encoder (`sumosim/wsp_encoder.py`)** — kompakter CoordConv + Spatial-Softmax CNN (`~135k` Params, `128×96` 4:3-Fischaugenbild), der raum- und pitch-invariant den Vektor zum Arena-Zentrum `(cx_ego, cy_ego)` sowie Gegner-Sichtbarkeit, -Lage und -Ausrichtung schätzt (inkl. TorchScript/ONNX-Export).
-2. **Belief-Observer & Online-Adaption (`sumosim/wsp_belief.py`)** — 14D Alpha-Beta-Observer, kreisförmiges **2D-Bayesian-Belief-Grid** (`~130` Arena-Zellen mit negativer Information im 125°-Sichtkegel) sowie Online-Residuen-Schätzer für eigenen Antrieb (Akku/Grip), Gegner-Schubwiderstand (`m_b/m_a`) und Gegner-Angriffstrieb.
-3. **Grey-Box-Weltmodell (`sumosim/wsp_wm.py`)** — differenzierbare 14D-Physik mit 16 per SysID gefitteten Skalaren, symmetrischem **L4-Rounded-Box-Kontakt** (inkl. Ecken-Drehmoment) und Motor-Latenzpuffer (`~80 ms`).
-4. **Pure-NumPy BPTT-Planer (`sumosim/wsp_planner.py`)** — Stage 1: vektorisiertes 4-Knoten-Halton-CEM; Stage 2: hand-abgeleitetes **Reverse-Mode BPTT + Two-Loop L-BFGS** mit einheitlicher differenzierbarer **Expected-Free-Energy (EFE)**-Zielfunktion (Angriff, Flankieren, Eigensicherheit & aktive Suche ohne State-Machine).
+1. **2-Frame Ego-Encoder (`sumosim/wsp_encoder.py`)** — kompakter 2-Frame CoordConv + Spatial-Softmax CNN (`~135k` Params, 100 % Sim-only trainiert, `128×96` 4:3-Fischaugenbilder), der raum- und pitch-invariant den Vektor zum Arena-Zentrum `(cx_ego, cy_ego)` sowie Gegner-Sichtbarkeit, -Lage und -Ausrichtung schätzt (inkl. TorchScript/ONNX-Export).
+2. **Belief-Observer & Online-Adaption (`sumosim/wsp_belief.py`)** — 14D Alpha-Beta-Observer, kreisförmiges **2D-Bayesian-Belief-Grid** (`~130` Arena-Zellen mit negativer Information im 125°-Sichtkegel) sowie 5 orthogonale Online-Residuen-Schätzer (`own_drive`, `own_grip`, `opp_resistance`, `opp_charge`, `opp_steer`).
+3. **Grey-Box-Weltmodell (`sumosim/wsp_wm.py`)** — differenzierbare 14D-Physik mit 17 per SysID gefitteten Skalaren, symmetrischem **L4-Rounded-Box-Kontakt** (inkl. Ecken-Drehmoment) und Motor-Latenzpuffer (`~80 ms`).
+4. **Pure-NumPy BPTT-Planer (`sumosim/wsp_planner.py`)** — Stage 1: vektorisiertes 5-Knoten-Halton-CEM (ohne handcodierte Makro-Seeds); Stage 2: hand-abgeleitetes **Reverse-Mode BPTT + Two-Loop L-BFGS** mit einheitlicher differenzierbarer **Expected-Free-Energy (EFE)**-Zielfunktion (Grip-adaptiver Edge-CBF, Center-Seeking unter Unsicherheit, Angriff & aktive Suche ohne State-Machine).
 
 Die Werte für Kamera, Antrieb, Verzögerung und Farben sind aus Teleop-Aufnahmen des echten Bots gemessen (siehe [Realismus](#realismus)).
 
@@ -24,7 +24,7 @@ Die Werte für Kamera, Antrieb, Verzögerung und Farben sind aus Teleop-Aufnahme
 | **Arena** | Flach, weiße Linie mit `Ø 1,52 m` innen, `3,5 cm` breit, matt glänzender dunkler Boden, Laborraum mit Zuschauern |
 | **Raus** | sobald ein Rad über der Linie ist, d. h. hinter ihrem Außenrand (`--out-rule wheel`; zum Testen `center`, `full`) |
 | **Gegner** | JetBot mit/ohne Ramme, schwarzes Gehäuse mit Keil, kleiner schwarzer Bot; Spielstile charge/flank/wait/wiggle/evade; WSP Self-Play; archivierter PPO-v4-Baseline-Loader |
-| **Planung & Wahrnehmung** | 16-Param L4-Box-WM + 2D-Belief-Grid + Pure-NumPy BPTT L-BFGS (`EFE`) + ~135k-Param Ego-Encoder |
+| **Planung & Wahrnehmung** | 17-Param L4-Box-WM + 5 Online-Skalare + 2D-Belief-Grid + Pure-NumPy BPTT L-BFGS (`EFE`) + ~135k-Param 2-Frame Ego-Encoder |
 
 ---
 

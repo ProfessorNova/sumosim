@@ -1,7 +1,7 @@
 """Compact 128x96 CoordConv + Spatial-Softmax Ego-Encoder, Mix-Dataset Collector, Trainer & ONNX Export.
 
 Designed for 20 Hz real-time execution on Jetson Nano (~135k parameters, standard Conv2d/BN/ReLU ops):
-  - Input:  RGB frame ``(B, 3, 96, 128)`` in ``[0, 1]`` (exact 5x 4:3 downsample of 640x480 camera)
+  - Input:  2-frame stacked RGB ``(B, 6, 96, 128)`` in ``[0, 1]`` (5x 4:3 downsample of 640x480 camera)
   - Output: rotation- and pitch-invariant ego-frame geometry:
       ``cx_ego, cy_ego``   arena center in our bot frame (+x forward, +y left) [m]
       ``ring_logit``       ring visibility confidence logit

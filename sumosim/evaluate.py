@@ -225,14 +225,7 @@ def compose_diagnostic_frame(
     wm = controller.planner.wm
     hx, hy, x_off = wm.hx, wm.hy, wm.x_off
 
-    # 3. Stage-1 Halton CEM alternative candidate paths (faint blue-slate threads)
-    cem_trajs = controller.planner.last_cem_trajs_a
-    for m_idx in range(len(cem_trajs)):
-        pts = [to_px(float(p[0]), float(p[1])) for p in cem_trajs[m_idx]]
-        if len(pts) > 1:
-            draw.line(pts, fill=(65, 95, 130), width=1)
-
-    # 4. World-Model Planned Horizon Ghost Footprints (t = 4, 8, 12, 16 -> 0.2s .. 0.8s ahead)
+    # 3. World-Model Planned Horizon Ghost Footprints (t = 4, 8, 12, 16 -> 0.2s .. 0.8s ahead)
     st_plan = controller.planner.last_states
     H = len(st_plan) - 1
     if H >= 4:
@@ -287,16 +280,7 @@ def compose_diagnostic_frame(
     draw.polygon(poly_a0, fill=(45, 185, 85), outline=(220, 255, 225))
     draw.line([poly_a0[0], poly_a0[1]], fill=(160, 255, 175), width=3)  # front ram edge
 
-    # Tactile inferred external push-force arrow F_ext (bright magenta!) on Bot A
     diag = controller.observer.diagnostics()
-    f_mag = float(diag.get("f_ext_mag", 0.0))
-    f_vis_thresh = 3.2 if controller.mode == "vision" else 1.5
-    if f_mag > f_vis_thresh:
-        fx_v, fy_v = float(diag["f_ext"][0]), float(diag["f_ext"][1])
-        arrow_len = min(0.42, 0.045 * f_mag)
-        ex, ey = to_px(ax + arrow_len * fx_v / f_mag, ay + arrow_len * fy_v / f_mag)
-        draw.line([(pax, pay), (ex, ey)], fill=(255, 65, 220), width=3)
-        draw.ellipse([ex - 3, ey - 3, ex + 3, ey + 3], fill=(255, 110, 240))
 
     # Bot B solid L4-box (red) + front ram highlight + velocity vector
     poly_b0 = _bot_box_poly(bx, by, sb, cb, hx, hy, x_off, to_px)
@@ -312,36 +296,33 @@ def compose_diagnostic_frame(
         draw.ellipse([gbx - 11, gby - 11, gbx + 11, gby + 11], outline=(240, 240, 240), width=1)
 
     # Legend strip at bottom of arena canvas
-    draw.text((ox + 6, oy + map_h - 14), "Cyn:Plan  Yel:Opp  Mag:PushForce(F_ext)", fill=(175, 182, 195))
+    draw.text((ox + 6, oy + map_h - 14), "Cyn:OurPlan   Yel:PredOpp   Org:Belief", fill=(175, 182, 195))
 
-    # --- Bottom Telemetry: Inferred Opponent Intent + Online WM Bars + Planned Motor Spline ---
-    ty = oy + map_h + 8
+    # --- Bottom Telemetry: Live Runtime + 5 Online WM Scalars + Planned Motor Spline ---
+    ty = oy + map_h + 10
     tx = bw + 12
     bar_w = panel_w - 24
 
-    intent_col = (255, 100, 220) if diag.get("blind_hit") else (255, 220, 110)
-    draw.text((tx, ty), f"WM INTENT: {diag.get('opp_intent', '?')}", fill=intent_col)
-    ty += 14
     draw.text(
         (tx, ty),
         f"{controller.mode.upper()} | enc={controller.last_enc_ms:.1f}ms plan={controller.last_plan_ms:.1f}ms | J={controller.planner.last_cost:+.1f}",
         fill=(180, 235, 255),
     )
-    ty += 22
-    _draw_bar(draw, tx, ty, bar_w, 8, diag["certainty"], (60, 200, 240), f"Certainty: {diag['certainty']:.2f} (p_vis={diag['p_vis']:.2f})")
     ty += 24
+    _draw_bar(draw, tx, ty, bar_w, 8, diag["certainty"], (60, 200, 240), f"Certainty: {diag['certainty']:.2f} (p_vis={diag['p_vis']:.2f})")
+    ty += 26
     _draw_bar(
         draw, tx, ty, bar_w, 8,
         (diag["own_drive"] - 0.65) / 0.80,
         (80, 220, 120),
-        f"drv:{diag['own_drive']:.2f}x grip:{diag.get('own_grip', 1.0):.2f}x trim:{diag.get('motor_trim', 0.0):+.2f} | res:{diag['opp_resistance']:.2f}x",
+        f"own drv:{diag['own_drive']:.2f}x grip:{diag['own_grip']:.2f}x | opp res:{diag['opp_resistance']:.2f}x",
     )
-    ty += 24
+    ty += 26
     _draw_bar(
         draw, tx, ty, bar_w, 8,
         diag["opp_charge"],
         (245, 195, 65),
-        f"opp chg:{diag['opp_charge']:.2f} str:{diag['opp_steer']:.2f} spd:{diag.get('opp_drive', 1.0):.2f}x rch:{100*diag.get('opp_reach', 0.0):+.1f}cm",
+        f"opp chg:{diag['opp_charge']:.2f} str:{diag['opp_steer']:.2f}",
     )
 
     # Mini plot of planned motor duties u_L (green), u_R (cyan) over the next 0.80 s
@@ -382,8 +363,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--opponent-strength", type=float, default=0.85, help="Scripted opponent strength")
     parser.add_argument("--img-width", type=int, default=128, help="Camera observation width")
     parser.add_argument("--img-height", type=int, default=96, help="Camera observation height")
-    parser.add_argument("--cem-samples", type=int, default=96, help="Stage 1 Halton CEM sample count")
-    parser.add_argument("--lbfgs-iters", type=int, default=8, help="Stage 2 BPTT L-BFGS iterations")
+    parser.add_argument("--cem-samples", type=int, default=64, help="Stage 1 Halton CEM sample count")
+    parser.add_argument("--lbfgs-iters", type=int, default=6, help="Stage 2 BPTT L-BFGS iterations")
     parser.add_argument("--no-randomize", action="store_true", help="Nominal robot and scene instead of randomized")
     parser.add_argument("--out-rule", choices=["wheel", "center", "full"], default="wheel", help="Ring-out rule")
     parser.add_argument("--record-video", type=str, default=None, help="Output MP4 path with WSP diagnostic overlay")

@@ -8,13 +8,13 @@ Actions ``u_a, u_b`` (2D each):
     ``[u_left, u_right]`` motor duties in ``[-1, 1]`` (positive = forward), with fractional
     command->motor latency matching ``sumosim.realism`` (~80 ms at 20 Hz = 1.6 steps).
 
-Physics (~16 SysID scalars, ``n_sub = 2``):
-    - Non-holonomic differential drive (longitudinal drive + lateral tire scrub + yaw drive + soft Coulomb drag)
+Physics (17 SysID scalars, ``n_sub = 2``):
+    - Non-holonomic differential drive (traction-saturated longitudinal drive, lateral tire scrub & yaw)
     - Symmetric two-body smooth L4-rounded-box contact SDF (captures elongated chassis+ram geometry,
       side vs front impacts, sliding friction, and off-center corner spin torques on both bots)
     - Online adaptation scalars passed at planning/rollout time:
-      ``own_drive`` (battery/grip scale), ``opp_resistance`` (effective opponent mass/grip ratio),
-      ``opp_charge`` & ``opp_steer`` (online-estimated opponent aggressiveness).
+      ``own_drive`` (battery/speed), ``own_grip`` (floor traction), ``opp_resistance`` (m_b/m_a),
+      plus opponent pursuit ``opp_charge`` & ``opp_steer``.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "a_fwd_max": (5.0, 13.0),    # longitudinal drive/braking traction saturation [m/s^2]
     "a_lat_max": (2.5, 8.5),     # lateral glossy-floor tire scrub saturation [m/s^2]
     "w_acc_max": (35.0, 130.0),  # rotational tire-torque saturation [rad/s^2]
-    "a_coul": (0.0, 2.0),
     # Physical STL contact envelope bounds (MuJoCo measured: nose-nose=0.275m, nose-side=0.203m)
     "hx": (0.095, 0.118),
     "hy": (0.060, 0.078),
@@ -60,14 +59,13 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "k_pen": (100.0, 420.0),
     "k_imp": (5.0, 28.0),
     "mu_col": (0.0, 0.8),
-    "k_tau_a": (20.0, 85.0),
-    "k_tau_b": (20.0, 85.0),
+    "k_tau": (20.0, 85.0),
 }
 
 
 @dataclass(frozen=True)
 class WmParams:
-    """Clamped physical scalar parameters of the 14D Sumo world model (SysID-fitted WM v4 defaults)."""
+    """Clamped physical scalar parameters of the 14D Sumo world model (17 SysID-fitted scalars)."""
 
     v_max: float = 1.07
     w_max: float = 15.1
@@ -77,7 +75,6 @@ class WmParams:
     a_fwd_max: float = 6.0
     a_lat_max: float = 4.5
     w_acc_max: float = 49.0
-    a_coul: float = 0.05
     hx: float = 0.103
     hy: float = 0.072
     x_off: float = 0.035
@@ -86,8 +83,7 @@ class WmParams:
     k_pen: float = 290.0
     k_imp: float = 22.0
     mu_col: float = 0.20
-    k_tau_a: float = 75.0
-    k_tau_b: float = 75.0
+    k_tau: float = 75.0
     latency_steps: float = 1.6  # nominal 80 ms / 50 ms
     n_sub: int = 2
     dt: float = DT_STEP
@@ -97,7 +93,10 @@ class WmParams:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> WmParams:
-        valid = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        data = dict(d)
+        if "k_tau" not in data and "k_tau_a" in data:
+            data["k_tau"] = data["k_tau_a"]
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**valid)
 
     def save(self, path: str | Path) -> None:
@@ -184,30 +183,13 @@ def _l4_box_contact_torch(
 
 
 class SumoWorldModel(nn.Module):
-    """Differentiable 16-parameter Grey-Box Sumo World Model (PyTorch module for SysID)."""
+    """Differentiable 17-parameter Grey-Box Sumo World Model (PyTorch module for SysID)."""
 
     def __init__(self, init: WmParams | None = None) -> None:
         super().__init__()
         p = init if init is not None else WmParams()
-        self.v_max = nn.Parameter(torch.tensor(float(p.v_max)))
-        self.w_max = nn.Parameter(torch.tensor(float(p.w_max)))
-        self.k_fwd = nn.Parameter(torch.tensor(float(p.k_fwd)))
-        self.k_lat = nn.Parameter(torch.tensor(float(p.k_lat)))
-        self.k_yaw = nn.Parameter(torch.tensor(float(p.k_yaw)))
-        self.a_fwd_max = nn.Parameter(torch.tensor(float(p.a_fwd_max)))
-        self.a_lat_max = nn.Parameter(torch.tensor(float(p.a_lat_max)))
-        self.w_acc_max = nn.Parameter(torch.tensor(float(p.w_acc_max)))
-        self.a_coul = nn.Parameter(torch.tensor(float(p.a_coul)))
-        self.hx = nn.Parameter(torch.tensor(float(p.hx)))
-        self.hy = nn.Parameter(torch.tensor(float(p.hy)))
-        self.x_off = nn.Parameter(torch.tensor(float(p.x_off)))
-        self.r_pad = nn.Parameter(torch.tensor(float(p.r_pad)))
-        self.c_sdf = nn.Parameter(torch.tensor(float(p.c_sdf)))
-        self.k_pen = nn.Parameter(torch.tensor(float(p.k_pen)))
-        self.k_imp = nn.Parameter(torch.tensor(float(p.k_imp)))
-        self.mu_col = nn.Parameter(torch.tensor(float(p.mu_col)))
-        self.k_tau_a = nn.Parameter(torch.tensor(float(p.k_tau_a)))
-        self.k_tau_b = nn.Parameter(torch.tensor(float(p.k_tau_b)))
+        for name in PARAM_BOUNDS:
+            setattr(self, name, nn.Parameter(torch.tensor(float(getattr(p, name)))))
         self.latency_steps = float(p.latency_steps)
         self.n_sub = int(p.n_sub)
         self.dt = float(p.dt)
@@ -223,10 +205,7 @@ class SumoWorldModel(nn.Module):
         u_b: torch.Tensor,
         own_drive: float | torch.Tensor = 1.0,
         own_grip: float | torch.Tensor = 1.0,
-        motor_trim: float | torch.Tensor = 0.0,
-        opp_drive: float | torch.Tensor = 1.0,
         opp_resistance: float | torch.Tensor = 1.0,
-        opp_reach: float | torch.Tensor = 0.0,
         n_sub: int | None = None,
     ) -> torch.Tensor:
         """Advance batched 14D states ``(B, 14)`` by one 50 ms control tick."""
@@ -244,23 +223,19 @@ class SumoWorldModel(nn.Module):
         a_fwd_a = a_fwd_max * own_grip
         a_lat_a = a_lat_max * own_grip
         w_acc_a = w_acc_max * own_grip
-        a_coul = _clamp_t(self.a_coul, "a_coul")
         hx = _clamp_t(self.hx, "hx")
         hy = _clamp_t(self.hy, "hy")
         x_off = _clamp_t(self.x_off, "x_off")
-        r_pad = torch.clamp(_clamp_t(self.r_pad, "r_pad") + opp_reach, 0.055, 0.115)
+        r_pad = _clamp_t(self.r_pad, "r_pad")
         c_sdf = _clamp_t(self.c_sdf, "c_sdf")
         k_pen = _clamp_t(self.k_pen, "k_pen")
         k_imp = _clamp_t(self.k_imp, "k_imp")
         mu_col = _clamp_t(self.mu_col, "mu_col")
-        k_tau_a = _clamp_t(self.k_tau_a, "k_tau_a")
-        k_tau_b = _clamp_t(self.k_tau_b, "k_tau_b")
+        k_tau = _clamp_t(self.k_tau, "k_tau")
 
         ax, ay, sa, ca, avx, avy, ava, bx, by, sb, cb, bvx, bvy, bva = (s[:, i] for i in range(14))
-        ua_l = u_a[:, 0] * (1.0 + motor_trim)
-        ua_r = u_a[:, 1] * (1.0 - motor_trim)
-        fa = 0.5 * (ua_l + ua_r)
-        ta = 0.5 * (ua_r - ua_l)
+        fa = 0.5 * (u_a[:, 0] + u_a[:, 1])
+        ta = 0.5 * (u_a[:, 1] - u_a[:, 0])
         fb = 0.5 * (u_b[:, 0] + u_b[:, 1])
         tb = 0.5 * (u_b[:, 1] - u_b[:, 0])
 
@@ -269,41 +244,35 @@ class SumoWorldModel(nn.Module):
         w_b = 2.0 / (1.0 + opp_resistance)
 
         for _ in range(nsub):
-            # --- Bot A anisotropic traction-saturated drive + floor drag ---
+            # --- Bot A traction-saturated non-holonomic drive ---
             vf_a = ca * avx + sa * avy
             vl_a = -sa * avx + ca * avy
             af_a = a_fwd_a * torch.tanh(k_fwd * (own_drive * v_max * fa - vf_a) / a_fwd_a)
             al_a = -a_lat_a * torch.tanh((k_lat * vl_a) / a_lat_a)
-            spd_a = torch.sqrt(avx * avx + avy * avy + 1e-4)
-            dd_ax = ca * af_a - sa * al_a - a_coul * avx / spd_a
-            dd_ay = sa * af_a + ca * al_a - a_coul * avy / spd_a
+            dd_ax = ca * af_a - sa * al_a
+            dd_ay = sa * af_a + ca * al_a
             dd_wa = w_acc_a * torch.tanh(k_yaw * (own_drive * w_max * ta - ava) / w_acc_a)
 
-            # --- Bot B anisotropic traction-saturated drive + floor drag ---
+            # --- Bot B traction-saturated non-holonomic drive ---
             vf_b = cb * bvx + sb * bvy
             vl_b = -sb * bvx + cb * bvy
-            af_b = a_fwd_max * torch.tanh(k_fwd * (opp_drive * v_max * fb - vf_b) / a_fwd_max)
+            af_b = a_fwd_max * torch.tanh(k_fwd * (v_max * fb - vf_b) / a_fwd_max)
             al_b = -a_lat_max * torch.tanh((k_lat * vl_b) / a_lat_max)
-            spd_b = torch.sqrt(bvx * bvx + bvy * bvy + 1e-4)
-            dd_bx = cb * af_b - sb * al_b - a_coul * bvx / spd_b
-            dd_by = sb * af_b + cb * al_b - a_coul * bvy / spd_b
-            dd_wb = w_acc_max * torch.tanh(k_yaw * (opp_drive * w_max * tb - bva) / w_acc_max)
+            dd_bx = cb * af_b - sb * al_b
+            dd_by = sb * af_b + cb * al_b
+            dd_wb = w_acc_max * torch.tanh(k_yaw * (w_max * tb - bva) / w_acc_max)
 
             # --- Symmetric two-body L4-box contact ---
-            pax = ax + x_off * ca
-            pay = ay + x_off * sa
-            pbx = bx + x_off * cb
-            pby = by + x_off * sb
-            dx = pax - pbx
-            dy = pay - pby
+            dx = (ax + x_off * ca) - (bx + x_off * cb)
+            dy = (ay + x_off * sa) - (by + x_off * sb)
             vrx = avx - bvx
             vry = avy - bvy
 
             fx1, fy1, tau_b = _l4_box_contact_torch(
-                dx, dy, sb, cb, vrx, vry, hx, hy, x_off, r_pad, c_sdf, k_pen, k_imp, mu_col, k_tau_b
+                dx, dy, sb, cb, vrx, vry, hx, hy, x_off, r_pad, c_sdf, k_pen, k_imp, mu_col, k_tau
             )
             fx2, fy2, tau_a = _l4_box_contact_torch(
-                -dx, -dy, sa, ca, -vrx, -vry, hx, hy, x_off, r_pad, c_sdf, k_pen, k_imp, mu_col, k_tau_a
+                -dx, -dy, sa, ca, -vrx, -vry, hx, hy, x_off, r_pad, c_sdf, k_pen, k_imp, mu_col, k_tau
             )
             fx = 0.5 * (fx1 - fx2)
             fy = 0.5 * (fy1 - fy2)
@@ -351,6 +320,53 @@ def _sigmoid_np(x: np.ndarray | float) -> np.ndarray | float:
     return 1.0 / (1.0 + np.exp(np.clip(-x, -40.0, 40.0)))
 
 
+def _l4_box_contact_np(
+    dx: np.ndarray,
+    dy: np.ndarray,
+    sb: np.ndarray,
+    cb: np.ndarray,
+    vrx: np.ndarray,
+    vry: np.ndarray,
+    hx: float,
+    hy: float,
+    x_off: float,
+    r_pad: float,
+    c_sdf: float,
+    k_pen: float,
+    k_imp: float,
+    mu_col: float,
+    k_tau: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized one-sided L4-rounded-box contact in NumPy (shared by both bot contact pairs)."""
+    lx = cb * dx + sb * dy
+    ly = -sb * dx + cb * dy
+    cx = np.clip(lx, -hx, hx)
+    cy = np.clip(ly, -hy, hy)
+    ex = lx - cx
+    ey = ly - cy
+    ex2, ey2 = ex * ex, ey * ey
+    q = ex2 * ex2 + ey2 * ey2 + 1e-10
+    dist = q ** 0.25
+    gx, gy = ex * ex2, ey * ey2
+    gn = np.sqrt(gx * gx + gy * gy + 1e-12)
+    nxl, nyl = gx / gn, gy / gn
+    nxw = cb * nxl - sb * nyl
+    nyw = sb * nxl + cb * nyl
+    zp = c_sdf * (r_pad - dist)
+    pen = _softplus_np(zp) / c_sdf
+    sig = _sigmoid_np(zp)
+    vn = vrx * nxw + vry * nyw
+    vt = -vrx * nyw + vry * nxw
+    fn = k_pen * pen + sig * k_imp * (_softplus_np(-10.0 * vn) * 0.1)
+    ft = -mu_col * fn * np.tanh(8.0 * vt)
+    fx = fn * nxw - ft * nyw
+    fy = fn * nyw + ft * nxw
+    flx = -(cb * fx + sb * fy)
+    fly = -(-sb * fx + cb * fy)
+    tau_b = k_tau * ((cx + x_off) * fly - cy * flx)
+    return fx, fy, tau_b
+
+
 def wm_step_numpy_batch(
     s: np.ndarray,
     u_a: np.ndarray,
@@ -358,10 +374,7 @@ def wm_step_numpy_batch(
     p: WmParams,
     own_drive: float = 1.0,
     own_grip: float = 1.0,
-    motor_trim: float = 0.0,
-    opp_drive: float = 1.0,
     opp_resistance: float = 1.0,
-    opp_reach: float = 0.0,
 ) -> np.ndarray:
     """Vectorized NumPy step of ``SumoWorldModel`` for shape ``(K, 14)`` (exact parity with PyTorch)."""
     dt_s = p.dt / p.n_sub
@@ -380,20 +393,16 @@ def wm_step_numpy_batch(
     bvy = s[:, 12].copy()
     bva = s[:, 13].copy()
 
-    ua_l = u_a[:, 0] * (1.0 + motor_trim)
-    ua_r = u_a[:, 1] * (1.0 - motor_trim)
-    fa = 0.5 * (ua_l + ua_r)
-    ta = 0.5 * (ua_r - ua_l)
+    fa = 0.5 * (u_a[:, 0] + u_a[:, 1])
+    ta = 0.5 * (u_a[:, 1] - u_a[:, 0])
     fb = 0.5 * (u_b[:, 0] + u_b[:, 1])
     tb = 0.5 * (u_b[:, 1] - u_b[:, 0])
 
     w_a = (2.0 * opp_resistance) / (1.0 + opp_resistance)
     w_b = 2.0 / (1.0 + opp_resistance)
 
-    hx, hy, x_off = p.hx, p.hy, p.x_off
-    r_pad = float(np.clip(p.r_pad + opp_reach, 0.055, 0.115))
-    c_sdf, k_pen, k_imp, mu_col = p.c_sdf, p.k_pen, p.k_imp, p.mu_col
-    k_tau_a, k_tau_b = p.k_tau_a, p.k_tau_b
+    hx, hy, x_off, r_pad = p.hx, p.hy, p.x_off, p.r_pad
+    c_sdf, k_pen, k_imp, mu_col, k_tau = p.c_sdf, p.k_pen, p.k_imp, p.mu_col, p.k_tau
 
     a_fwd_max, a_lat_max, w_acc_max = p.a_fwd_max, p.a_lat_max, p.w_acc_max
     a_fwd_a = a_fwd_max * own_grip
@@ -407,85 +416,29 @@ def wm_step_numpy_batch(
         vl_a = -sa * avx + ca * avy
         af_a = a_fwd_a * np.tanh(p.k_fwd * (own_drive * p.v_max * fa - vf_a) * inv_af_a)
         al_a = -a_lat_a * np.tanh((p.k_lat * vl_a) * inv_al_a)
-        spd_a = np.sqrt(avx * avx + avy * avy + 1e-4)
-        dd_ax = ca * af_a - sa * al_a - p.a_coul * avx / spd_a
-        dd_ay = sa * af_a + ca * al_a - p.a_coul * avy / spd_a
+        dd_ax = ca * af_a - sa * al_a
+        dd_ay = sa * af_a + ca * al_a
         dd_wa = w_acc_a * np.tanh(p.k_yaw * (own_drive * p.w_max * ta - ava) * inv_wa_a)
 
         vf_b = cb * bvx + sb * bvy
         vl_b = -sb * bvx + cb * bvy
-        af_b = a_fwd_max * np.tanh(p.k_fwd * (opp_drive * p.v_max * fb - vf_b) * inv_af)
+        af_b = a_fwd_max * np.tanh(p.k_fwd * (p.v_max * fb - vf_b) * inv_af)
         al_b = -a_lat_max * np.tanh((p.k_lat * vl_b) * inv_al)
-        spd_b = np.sqrt(bvx * bvx + bvy * bvy + 1e-4)
-        dd_bx = cb * af_b - sb * al_b - p.a_coul * bvx / spd_b
-        dd_by = sb * af_b + cb * al_b - p.a_coul * bvy / spd_b
-        dd_wb = w_acc_max * np.tanh(p.k_yaw * (opp_drive * p.w_max * tb - bva) * inv_wa)
+        dd_bx = cb * af_b - sb * al_b
+        dd_by = sb * af_b + cb * al_b
+        dd_wb = w_acc_max * np.tanh(p.k_yaw * (p.w_max * tb - bva) * inv_wa)
 
-        pax = ax + x_off * ca
-        pay = ay + x_off * sa
-        pbx = bx + x_off * cb
-        pby = by + x_off * sb
-        dx = pax - pbx
-        dy = pay - pby
+        dx = (ax + x_off * ca) - (bx + x_off * cb)
+        dy = (ay + x_off * sa) - (by + x_off * sb)
         vrx = avx - bvx
         vry = avy - bvy
 
-        # Contact 1: A vs B's L4 box
-        lx1 = cb * dx + sb * dy
-        ly1 = -sb * dx + cb * dy
-        cx1 = np.clip(lx1, -hx, hx)
-        cy1 = np.clip(ly1, -hy, hy)
-        ex1 = lx1 - cx1
-        ey1 = ly1 - cy1
-        ex1_2, ey1_2 = ex1 * ex1, ey1 * ey1
-        q1 = ex1_2 * ex1_2 + ey1_2 * ey1_2 + 1e-10
-        dist1 = q1 ** 0.25
-        gx1, gy1 = ex1 * ex1_2, ey1 * ey1_2
-        gn1 = np.sqrt(gx1 * gx1 + gy1 * gy1 + 1e-12)
-        nxl1, nyl1 = gx1 / gn1, gy1 / gn1
-        nxw1 = cb * nxl1 - sb * nyl1
-        nyw1 = sb * nxl1 + cb * nyl1
-        zp1 = c_sdf * (r_pad - dist1)
-        pen1 = _softplus_np(zp1) / c_sdf
-        sig1 = _sigmoid_np(zp1)
-        vn1 = vrx * nxw1 + vry * nyw1
-        vt1 = -vrx * nyw1 + vry * nxw1
-        fn1 = k_pen * pen1 + sig1 * k_imp * (_softplus_np(-10.0 * vn1) * 0.1)
-        ft1 = -mu_col * fn1 * np.tanh(8.0 * vt1)
-        fx1 = fn1 * nxw1 - ft1 * nyw1
-        fy1 = fn1 * nyw1 + ft1 * nxw1
-        flx1 = -(cb * fx1 + sb * fy1)
-        fly1 = -(-sb * fx1 + cb * fy1)
-        tau_b = k_tau_b * ((cx1 + x_off) * fly1 - cy1 * flx1)
-
-        # Contact 2: B vs A's L4 box
-        lx2 = ca * (-dx) + sa * (-dy)
-        ly2 = -sa * (-dx) + ca * (-dy)
-        cx2 = np.clip(lx2, -hx, hx)
-        cy2 = np.clip(ly2, -hy, hy)
-        ex2 = lx2 - cx2
-        ey2 = ly2 - cy2
-        ex2_2, ey2_2 = ex2 * ex2, ey2 * ey2
-        q2 = ex2_2 * ex2_2 + ey2_2 * ey2_2 + 1e-10
-        dist2 = q2 ** 0.25
-        gx2, gy2 = ex2 * ex2_2, ey2 * ey2_2
-        gn2 = np.sqrt(gx2 * gx2 + gy2 * gy2 + 1e-12)
-        nxl2, nyl2 = gx2 / gn2, gy2 / gn2
-        nxw2 = ca * nxl2 - sa * nyl2
-        nyw2 = sa * nxl2 + ca * nyl2
-        zp2 = c_sdf * (r_pad - dist2)
-        pen2 = _softplus_np(zp2) / c_sdf
-        sig2 = _sigmoid_np(zp2)
-        vn2 = (-vrx) * nxw2 + (-vry) * nyw2
-        vt2 = -(-vrx) * nyw2 + (-vry) * nxw2
-        fn2 = k_pen * pen2 + sig2 * k_imp * (_softplus_np(-10.0 * vn2) * 0.1)
-        ft2 = -mu_col * fn2 * np.tanh(8.0 * vt2)
-        fx2 = fn2 * nxw2 - ft2 * nyw2
-        fy2 = fn2 * nyw2 + ft2 * nxw2
-        flx2 = -(ca * fx2 + sa * fy2)
-        fly2 = -(-sa * fx2 + ca * fy2)
-        tau_a = k_tau_a * ((cx2 + x_off) * fly2 - cy2 * flx2)
-
+        fx1, fy1, tau_b = _l4_box_contact_np(
+            dx, dy, sb, cb, vrx, vry, hx, hy, x_off, r_pad, c_sdf, k_pen, k_imp, mu_col, k_tau
+        )
+        fx2, fy2, tau_a = _l4_box_contact_np(
+            -dx, -dy, sa, ca, -vrx, -vry, hx, hy, x_off, r_pad, c_sdf, k_pen, k_imp, mu_col, k_tau
+        )
         fx = 0.5 * (fx1 - fx2)
         fy = 0.5 * (fy1 - fy2)
 
