@@ -91,11 +91,13 @@ class PlannerConfig:
     lbfgs_iters: int = 8           # Stage 2 Two-Loop L-BFGS iterations
     lbfgs_mem: int = 6
     ring_radius: float = ARENA_RADIUS
-    safe_margin: float = 0.135     # safe_r = 0.660 m (combined with outward-velocity CBF tau_cbf = 0.155 s!)
-    tau_cbf: float = 0.155         # outward radial velocity braking lookahead [s] (80ms latency + braking distance!)
+    safe_margin: float = 0.135     # safe_r = 0.660 m (combined with grip-adaptive outward-velocity CBF!)
+    tau_cbf_dead: float = 0.075    # motor latency dead-time lookahead [s]
+    tau_cbf_brake: float = 0.065   # nominal braking lookahead [s] (scaled by 1 / online.own_grip!)
     # Unified EFE weights
     w_self_out: float = 340.0      # hard smooth CBF wall against self ring-out (always dominates j_unjam near edge!)
     w_self_edge: float = 2.0       # steady inner-arena pull beyond r > 0.48
+    w_search_center: float = 18.0  # uncertainty-weighted center-seeking: return toward (0,0) when opponent is unknown!
     w_pin: float = 16.0            # anti-pinning penalty only when pinned near our edge (r_a > 0.44 & r_a > r_b)
     w_opp_out: float = 15.0        # primary Sumo objective: push opponent outward (r_b)
     w_opp_ring: float = 32.0       # steep bonus as opponent nears/crosses white ring
@@ -151,6 +153,8 @@ class WspSumoPlanner:
                 [[-0.6, -1.5], [0.8, -1.2], [1.4, 1.2], [1.5, 1.5], [1.5, 1.5]],       # edge reverse-escape right
                 [[-0.7, 0.7], [-0.7, 0.7], [-0.7, 0.7], [-0.6, 0.6], [-0.5, 0.5]],     # steady CCW search sweep
                 [[0.7, -0.7], [0.7, -0.7], [0.7, -0.7], [0.6, -0.6], [0.5, -0.5]],     # steady CW search sweep
+                [[0.3, 1.4], [0.4, 1.4], [0.5, 1.5], [0.4, 1.4], [0.3, 1.4]],          # spiral-inward CCW center search
+                [[1.4, 0.3], [1.4, 0.4], [1.5, 0.5], [1.4, 0.4], [1.4, 0.3]],          # spiral-inward CW center search
                 [[-1.5, 1.5], [-1.5, 1.5], [-1.2, 1.2], [1.0, 1.5], [1.6, 1.6]],       # fast 180-deg snap-spin CCW -> charge
                 [[1.5, -1.5], [1.5, -1.5], [1.2, -1.2], [1.5, 1.0], [1.6, 1.6]],       # fast 180-deg snap-spin CW -> charge
                 [[1.6, 1.6], [1.6, 1.6], [-1.5, 1.5], [1.4, 1.6], [1.6, 1.6]],         # T-bone forward break-free -> whip left
@@ -230,8 +234,10 @@ class WspSumoPlanner:
         a_lag1 = np.repeat(a_hist1[None, :], B, axis=0)
 
         safe_r = cfg.ring_radius - cfg.safe_margin
+        tau_cbf = float(np.clip(cfg.tau_cbf_dead + cfg.tau_cbf_brake / max(online.own_grip, 0.45), 0.10, 0.22))
         opp_ring_th = cfg.ring_radius - 0.12
         unc = 1.0 - cert
+        trim = float(online.motor_trim)
         gx = grid_xy[:, 0][None, :]  # (1, M)
         gy = grid_xy[:, 1][None, :]
         gp = grid_p[None, :]
@@ -246,6 +252,9 @@ class WspSumoPlanner:
                 u_eff = one_m_a * u_prev1[None, :] + alpha * u_plan[:, 0, :]
             else:
                 u_eff = one_m_a * u_plan[:, k - 2, :] + alpha * u_plan[:, k - 1, :]
+
+            if abs(trim) > 1e-6:
+                u_eff = np.stack([u_eff[:, 0] * (1.0 + trim), u_eff[:, 1] * (1.0 - trim)], axis=-1)
 
             # Contact-gated yaw-jam constraint (smoothly unlocks steering once Bot A breaks past d > 0.30 m!)
             yb = float(online.yaw_block)
@@ -270,8 +279,11 @@ class WspSumoPlanner:
                 u_b,
                 p,
                 own_drive=online.own_drive,
+                own_grip=online.own_grip,
+                motor_trim=0.0,
                 opp_drive=online.opp_drive,
                 opp_resistance=online.opp_resistance,
+                opp_reach=online.opp_reach,
             )
             a_lag2 = a_lag1
             a_lag1 = a_curr
@@ -280,15 +292,19 @@ class WspSumoPlanner:
             ax, ay, sa, ca = s[:, 0], s[:, 1], s[:, 2], s[:, 3]
             bx, by = s[:, 7], s[:, 8]
 
-            # 1. Self safety Control Barrier Function (CBF): r_cbf = r_a + tau_cbf * softplus(v_out)
-            # Brakes early when flying outward fast (skid protection!) while allowing slow edge pushes!
+            # 1. Self safety Control Barrier Function (CBF): r_cbf = r_a + tau_cbf(grip) * softplus(v_out)
+            # Brakes earlier on slippery floors (low own_grip) while allowing tight edge pushes on sticky floors!
             ra = np.sqrt(ax * ax + ay * ay + 1e-6)
             v_out = (ax * s[:, 4] + ay * s[:, 5]) / ra
             v_out_pos = _softplus_arr(10.0 * v_out) * 0.1
-            r_cbf = ra + cfg.tau_cbf * v_out_pos
+            r_cbf = ra + tau_cbf * v_out_pos
             pen_out = _softplus_arr(24.0 * (r_cbf - safe_r)) / 24.0
             pen_edge = _softplus_arr(12.0 * (ra - 0.48)) / 12.0
-            j_safe = cfg.w_self_out * (pen_out * pen_out + 0.15 * pen_out) + cfg.w_self_edge * (pen_edge * pen_edge)
+            j_safe = (
+                cfg.w_self_out * (pen_out * pen_out + 0.15 * pen_out)
+                + cfg.w_self_edge * (pen_edge * pen_edge)
+                + cfg.w_search_center * unc * (ax * ax + ay * ay)
+            )
 
             # 2. Pragmatic Sumo objective (soft center-dominance gated push + edge anti-pinning)
             rb = np.sqrt(bx * bx + by * by + 1e-6)
@@ -518,18 +534,22 @@ class WspSumoPlanner:
 
         v_max, w_max = p.v_max, p.w_max
         k_fwd, k_lat, k_yaw, a_coul = p.k_fwd, p.k_lat, p.k_yaw, p.a_coul
+        own_drv, own_grip, trim = online.own_drive, online.own_grip, float(online.motor_trim)
+        opp_drv, opp_res = online.opp_drive, online.opp_resistance
         a_fwd_max, a_lat_max, w_acc_max = p.a_fwd_max, p.a_lat_max, p.w_acc_max
+        a_fwd_a, a_lat_a, w_acc_a = a_fwd_max * own_grip, a_lat_max * own_grip, w_acc_max * own_grip
+        inv_af_a, inv_al_a, inv_wa_a = 1.0 / a_fwd_a, 1.0 / a_lat_a, 1.0 / w_acc_a
         inv_af, inv_al, inv_wa = 1.0 / a_fwd_max, 1.0 / a_lat_max, 1.0 / w_acc_max
-        hx, hy, x_off, r_pad = p.hx, p.hy, p.x_off, p.r_pad
+        hx, hy, x_off = p.hx, p.hy, p.x_off
+        r_pad = float(np.clip(p.r_pad + online.opp_reach, 0.055, 0.115))
         c_sdf, k_pen, k_imp, mu_col = p.c_sdf, p.k_pen, p.k_imp, p.mu_col
         k_tau_a, k_tau_b = p.k_tau_a, p.k_tau_b
-        own_drv, opp_drv = online.own_drive, online.opp_drive
-        opp_res = online.opp_resistance
         opp_chg, opp_str = online.opp_charge, online.opp_steer
         w_a = (2.0 * opp_res) / (1.0 + opp_res)
         w_b = 2.0 / (1.0 + opp_res)
 
         safe_r = cfg.ring_radius - cfg.safe_margin
+        tau_cbf = float(np.clip(cfg.tau_cbf_dead + cfg.tau_cbf_brake / max(own_grip, 0.45), 0.10, 0.22))
         opp_ring_th = cfg.ring_radius - 0.12
         opp_edge_r = cfg.ring_radius - 0.13
         unc = 1.0 - cert
@@ -563,6 +583,8 @@ class WspSumoPlanner:
             else:
                 ua_l = one_m_a * float(u_plan[k - 2, 0]) + alpha * float(u_plan[k - 1, 0])
                 ua_r = one_m_a * float(u_plan[k - 2, 1]) + alpha * float(u_plan[k - 1, 1])
+            ua_l *= (1.0 + trim)
+            ua_r *= (1.0 - trim)
 
             # Opponent smooth policy from lagged A position (a_lag2_x, a_lag2_y)
             odx = a_lag2_x - bx
@@ -631,15 +653,15 @@ class WspSumoPlanner:
             for _ in range(nsub):
                 vf_a = ca * avx + sa * avy
                 vl_a = -sa * avx + ca * avy
-                th_fa = math.tanh(k_fwd * (own_drv * v_max * fa - vf_a) * inv_af)
-                th_la = math.tanh((k_lat * vl_a) * inv_al)
-                af_a = a_fwd_max * th_fa
-                al_a = -a_lat_max * th_la
+                th_fa = math.tanh(k_fwd * (own_drv * v_max * fa - vf_a) * inv_af_a)
+                th_la = math.tanh((k_lat * vl_a) * inv_al_a)
+                af_a = a_fwd_a * th_fa
+                al_a = -a_lat_a * th_la
                 spd_a = math.sqrt(avx * avx + avy * avy + 1e-4)
                 dd_ax = ca * af_a - sa * al_a - a_coul * avx / spd_a
                 dd_ay = sa * af_a + ca * al_a - a_coul * avy / spd_a
-                th_wa = math.tanh(k_yaw * (own_drv * w_max * ta - ava) * inv_wa)
-                dd_wa = w_acc_max * th_wa
+                th_wa = math.tanh(k_yaw * (own_drv * w_max * ta - ava) * inv_wa_a)
+                dd_wa = w_acc_a * th_wa
 
                 vf_b = cb * bvx + sb * bvy
                 vl_b = -sb * bvx + cb * bvy
@@ -718,14 +740,18 @@ class WspSumoPlanner:
             z_vo = 10.0 * v_out
             vo_pos = _softplus_s(z_vo) * 0.1
             sig_vo = _sigmoid_s(z_vo)
-            r_cbf = ra + cfg.tau_cbf * vo_pos
+            r_cbf = ra + tau_cbf * vo_pos
             z_out = 24.0 * (r_cbf - safe_r)
             pen_out = _softplus_s(z_out) / 24.0
             sig_out = _sigmoid_s(z_out)
             z_ed = 12.0 * (ra - 0.48)
             pen_ed = _softplus_s(z_ed) / 12.0
             sig_ed = _sigmoid_s(z_ed)
-            j_safe = cfg.w_self_out * (pen_out * pen_out + 0.15 * pen_out) + cfg.w_self_edge * (pen_ed * pen_ed)
+            j_safe = (
+                cfg.w_self_out * (pen_out * pen_out + 0.15 * pen_out)
+                + cfg.w_self_edge * (pen_ed * pen_ed)
+                + cfg.w_search_center * unc * (ax * ax + ay * ay)
+            )
 
             rb = math.sqrt(bx * bx + by * by + 1e-6)
             z_br = 14.0 * (rb - opp_ring_th)
@@ -816,13 +842,14 @@ class WspSumoPlanner:
                 g_u_plan[k - 1, 0] -= 2.0 * cfg.w_du * du_l
                 g_u_plan[k - 1, 1] -= 2.0 * cfg.w_du * du_r
 
-            # 1. Self safety Control Barrier Function (CBF) grads
+            # 1. Self safety Control Barrier Function (CBF) + uncertainty center-seeking grads
             g_rcbf = cfg.w_self_out * (2.0 * pen_out + 0.15) * sig_out * tw
             g_ra_safe = g_rcbf + cfg.w_self_edge * (2.0 * pen_ed) * sig_ed * tw
-            g_vout = g_rcbf * cfg.tau_cbf * sig_vo
+            g_vout = g_rcbf * tau_cbf * sig_vo
             inv_ra = 1.0 / ra
-            g_ax += g_ra_safe * (ax_e * inv_ra) + g_vout * ((avx_e - v_out * ax_e * inv_ra) * inv_ra)
-            g_ay += g_ra_safe * (ay_e * inv_ra) + g_vout * ((avy_e - v_out * ay_e * inv_ra) * inv_ra)
+            g_sc = 2.0 * cfg.w_search_center * unc * tw
+            g_ax += g_ra_safe * (ax_e * inv_ra) + g_vout * ((avx_e - v_out * ax_e * inv_ra) * inv_ra) + g_sc * ax_e
+            g_ay += g_ra_safe * (ay_e * inv_ra) + g_vout * ((avy_e - v_out * ay_e * inv_ra) * inv_ra) + g_sc * ay_e
             g_avx += g_vout * (ax_e * inv_ra)
             g_avy += g_vout * (ay_e * inv_ra)
 
@@ -1072,9 +1099,9 @@ class WspSumoPlanner:
                 g_by -= g_dpin * (dy_pin * inv_dp)
                 g_ta = g_ta * (1.0 - mag_yb * pin_gate * (0.78 + 0.20 * sig_tb))
 
-            # Reverse motor latency: u_eff[k] -> u_plan[k-1], u_plan[k-2]
-            g_ual = 0.5 * (g_fa - g_ta)
-            g_uar = 0.5 * (g_fa + g_ta)
+            # Reverse motor trim & motor latency: u_eff[k] -> u_plan[k-1], u_plan[k-2]
+            g_ual = 0.5 * (g_fa - g_ta) * (1.0 + trim)
+            g_uar = 0.5 * (g_fa + g_ta) * (1.0 - trim)
             if k >= 1:
                 g_u_plan[k - 1, 0] += alpha * g_ual
                 g_u_plan[k - 1, 1] += alpha * g_uar
@@ -1241,6 +1268,7 @@ class WspSumoPlanner:
         a_lag1 = np.repeat(a_hist1[None, :], B, axis=0)
         out = np.empty((B, H + 1, 2), dtype=np.float64)
         out[:, 0, :] = s[:, :2]
+        trim = float(online.motor_trim)
         for k in range(H):
             if k == 0:
                 u_eff = np.repeat((one_m_a * u_prev2 + alpha * u_prev1)[None, :], B, axis=0)
@@ -1248,6 +1276,8 @@ class WspSumoPlanner:
                 u_eff = one_m_a * u_prev1[None, :] + alpha * u_plan[:, 0, :]
             else:
                 u_eff = one_m_a * u_plan[:, k - 2, :] + alpha * u_plan[:, k - 1, :]
+            if abs(trim) > 1e-6:
+                u_eff = np.stack([u_eff[:, 0] * (1.0 + trim), u_eff[:, 1] * (1.0 - trim)], axis=-1)
             yb = float(online.yaw_block)
             if abs(yb) > 1e-4:
                 sgn_yb = 1.0 if yb > 0.0 else -1.0
@@ -1263,7 +1293,8 @@ class WspSumoPlanner:
             a_curr = s[:, :2].copy()
             s = wm_step_numpy_batch(
                 s, u_eff, u_b, p,
-                own_drive=online.own_drive, opp_drive=online.opp_drive, opp_resistance=online.opp_resistance,
+                own_drive=online.own_drive, own_grip=online.own_grip, motor_trim=0.0,
+                opp_drive=online.opp_drive, opp_resistance=online.opp_resistance, opp_reach=online.opp_reach,
             )
             a_lag2, a_lag1 = a_lag1, a_curr
             out[:, k + 1, :] = s[:, :2]
@@ -1307,7 +1338,8 @@ def run_grad_check(wm_params: WmParams | None = None, eps: float = 1e-6, seed: i
     a_hist2 = np.array([-0.19, 0.03], dtype=np.float64)
     a_hist1 = np.array([-0.16, 0.035], dtype=np.float64)
     online = OnlineEstimate(
-        own_drive=1.08, opp_drive=0.95, opp_resistance=1.65, opp_charge=0.75, opp_steer=0.70, yaw_block=0.85
+        own_drive=1.08, own_grip=0.78, motor_trim=0.09, opp_drive=1.12,
+        opp_resistance=1.65, opp_reach=0.014, opp_charge=0.75, opp_steer=0.70, yaw_block=0.85,
     )
     z = rng.uniform(-0.9, 0.9, size=planner.cfg.n_knots * 2)
 

@@ -222,8 +222,11 @@ class SumoWorldModel(nn.Module):
         u_a: torch.Tensor,
         u_b: torch.Tensor,
         own_drive: float | torch.Tensor = 1.0,
+        own_grip: float | torch.Tensor = 1.0,
+        motor_trim: float | torch.Tensor = 0.0,
         opp_drive: float | torch.Tensor = 1.0,
         opp_resistance: float | torch.Tensor = 1.0,
+        opp_reach: float | torch.Tensor = 0.0,
         n_sub: int | None = None,
     ) -> torch.Tensor:
         """Advance batched 14D states ``(B, 14)`` by one 50 ms control tick."""
@@ -238,11 +241,14 @@ class SumoWorldModel(nn.Module):
         a_fwd_max = _clamp_t(self.a_fwd_max, "a_fwd_max")
         a_lat_max = _clamp_t(self.a_lat_max, "a_lat_max")
         w_acc_max = _clamp_t(self.w_acc_max, "w_acc_max")
+        a_fwd_a = a_fwd_max * own_grip
+        a_lat_a = a_lat_max * own_grip
+        w_acc_a = w_acc_max * own_grip
         a_coul = _clamp_t(self.a_coul, "a_coul")
         hx = _clamp_t(self.hx, "hx")
         hy = _clamp_t(self.hy, "hy")
         x_off = _clamp_t(self.x_off, "x_off")
-        r_pad = _clamp_t(self.r_pad, "r_pad")
+        r_pad = torch.clamp(_clamp_t(self.r_pad, "r_pad") + opp_reach, 0.055, 0.115)
         c_sdf = _clamp_t(self.c_sdf, "c_sdf")
         k_pen = _clamp_t(self.k_pen, "k_pen")
         k_imp = _clamp_t(self.k_imp, "k_imp")
@@ -251,8 +257,10 @@ class SumoWorldModel(nn.Module):
         k_tau_b = _clamp_t(self.k_tau_b, "k_tau_b")
 
         ax, ay, sa, ca, avx, avy, ava, bx, by, sb, cb, bvx, bvy, bva = (s[:, i] for i in range(14))
-        fa = 0.5 * (u_a[:, 0] + u_a[:, 1])
-        ta = 0.5 * (u_a[:, 1] - u_a[:, 0])
+        ua_l = u_a[:, 0] * (1.0 + motor_trim)
+        ua_r = u_a[:, 1] * (1.0 - motor_trim)
+        fa = 0.5 * (ua_l + ua_r)
+        ta = 0.5 * (ua_r - ua_l)
         fb = 0.5 * (u_b[:, 0] + u_b[:, 1])
         tb = 0.5 * (u_b[:, 1] - u_b[:, 0])
 
@@ -264,12 +272,12 @@ class SumoWorldModel(nn.Module):
             # --- Bot A anisotropic traction-saturated drive + floor drag ---
             vf_a = ca * avx + sa * avy
             vl_a = -sa * avx + ca * avy
-            af_a = a_fwd_max * torch.tanh(k_fwd * (own_drive * v_max * fa - vf_a) / a_fwd_max)
-            al_a = -a_lat_max * torch.tanh((k_lat * vl_a) / a_lat_max)
+            af_a = a_fwd_a * torch.tanh(k_fwd * (own_drive * v_max * fa - vf_a) / a_fwd_a)
+            al_a = -a_lat_a * torch.tanh((k_lat * vl_a) / a_lat_a)
             spd_a = torch.sqrt(avx * avx + avy * avy + 1e-4)
             dd_ax = ca * af_a - sa * al_a - a_coul * avx / spd_a
             dd_ay = sa * af_a + ca * al_a - a_coul * avy / spd_a
-            dd_wa = w_acc_max * torch.tanh(k_yaw * (own_drive * w_max * ta - ava) / w_acc_max)
+            dd_wa = w_acc_a * torch.tanh(k_yaw * (own_drive * w_max * ta - ava) / w_acc_a)
 
             # --- Bot B anisotropic traction-saturated drive + floor drag ---
             vf_b = cb * bvx + sb * bvy
@@ -349,8 +357,11 @@ def wm_step_numpy_batch(
     u_b: np.ndarray,
     p: WmParams,
     own_drive: float = 1.0,
+    own_grip: float = 1.0,
+    motor_trim: float = 0.0,
     opp_drive: float = 1.0,
     opp_resistance: float = 1.0,
+    opp_reach: float = 0.0,
 ) -> np.ndarray:
     """Vectorized NumPy step of ``SumoWorldModel`` for shape ``(K, 14)`` (exact parity with PyTorch)."""
     dt_s = p.dt / p.n_sub
@@ -369,30 +380,37 @@ def wm_step_numpy_batch(
     bvy = s[:, 12].copy()
     bva = s[:, 13].copy()
 
-    fa = 0.5 * (u_a[:, 0] + u_a[:, 1])
-    ta = 0.5 * (u_a[:, 1] - u_a[:, 0])
+    ua_l = u_a[:, 0] * (1.0 + motor_trim)
+    ua_r = u_a[:, 1] * (1.0 - motor_trim)
+    fa = 0.5 * (ua_l + ua_r)
+    ta = 0.5 * (ua_r - ua_l)
     fb = 0.5 * (u_b[:, 0] + u_b[:, 1])
     tb = 0.5 * (u_b[:, 1] - u_b[:, 0])
 
     w_a = (2.0 * opp_resistance) / (1.0 + opp_resistance)
     w_b = 2.0 / (1.0 + opp_resistance)
 
-    hx, hy, x_off, r_pad = p.hx, p.hy, p.x_off, p.r_pad
+    hx, hy, x_off = p.hx, p.hy, p.x_off
+    r_pad = float(np.clip(p.r_pad + opp_reach, 0.055, 0.115))
     c_sdf, k_pen, k_imp, mu_col = p.c_sdf, p.k_pen, p.k_imp, p.mu_col
     k_tau_a, k_tau_b = p.k_tau_a, p.k_tau_b
 
     a_fwd_max, a_lat_max, w_acc_max = p.a_fwd_max, p.a_lat_max, p.w_acc_max
+    a_fwd_a = a_fwd_max * own_grip
+    a_lat_a = a_lat_max * own_grip
+    w_acc_a = w_acc_max * own_grip
+    inv_af_a, inv_al_a, inv_wa_a = 1.0 / a_fwd_a, 1.0 / a_lat_a, 1.0 / w_acc_a
     inv_af, inv_al, inv_wa = 1.0 / a_fwd_max, 1.0 / a_lat_max, 1.0 / w_acc_max
 
     for _ in range(p.n_sub):
         vf_a = ca * avx + sa * avy
         vl_a = -sa * avx + ca * avy
-        af_a = a_fwd_max * np.tanh(p.k_fwd * (own_drive * p.v_max * fa - vf_a) * inv_af)
-        al_a = -a_lat_max * np.tanh((p.k_lat * vl_a) * inv_al)
+        af_a = a_fwd_a * np.tanh(p.k_fwd * (own_drive * p.v_max * fa - vf_a) * inv_af_a)
+        al_a = -a_lat_a * np.tanh((p.k_lat * vl_a) * inv_al_a)
         spd_a = np.sqrt(avx * avx + avy * avy + 1e-4)
         dd_ax = ca * af_a - sa * al_a - p.a_coul * avx / spd_a
         dd_ay = sa * af_a + ca * al_a - p.a_coul * avy / spd_a
-        dd_wa = w_acc_max * np.tanh(p.k_yaw * (own_drive * p.w_max * ta - ava) * inv_wa)
+        dd_wa = w_acc_a * np.tanh(p.k_yaw * (own_drive * p.w_max * ta - ava) * inv_wa_a)
 
         vf_b = cb * bvx + sb * bvy
         vl_b = -sb * bvx + cb * bvy

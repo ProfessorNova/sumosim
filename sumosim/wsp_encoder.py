@@ -68,19 +68,25 @@ class SpatialSoftmax2d(nn.Module):
 
 
 class WspEgoEncoder(nn.Module):
-    """~135k-parameter CoordConv + Spatial-Softmax Ego-Encoder for 128x96 JetBot fisheye frames."""
+    """~135k-parameter 2-Frame Temporal CoordConv + Spatial-Softmax Ego-Encoder for 128x96 JetBot fisheye frames.
 
-    def __init__(self, img_h: int = ENC_H, img_w: int = ENC_W) -> None:
+    Supports ``n_frames=2`` (default: stacked ``[prev_rgb, curr_rgb]`` -> 6 channels + 2 CoordConv = 8 ch)
+    as well as legacy ``n_frames=1`` checkpoints seamlessly.
+    """
+
+    def __init__(self, img_h: int = ENC_H, img_w: int = ENC_W, n_frames: int = 2) -> None:
         super().__init__()
         self.img_h = int(img_h)
         self.img_w = int(img_w)
+        self.n_frames = int(n_frames)
 
         xs = torch.linspace(-1.0, 1.0, self.img_w)
         ys = torch.linspace(-1.0, 1.0, self.img_h)
         gy, gx = torch.meshgrid(ys, xs, indexing="ij")
         self.register_buffer("coord_grid", torch.stack([gx, gy], dim=0).unsqueeze(0))  # (1, 2, H, W)
 
-        self.conv1 = nn.Sequential(nn.Conv2d(5, 24, 5, stride=2, padding=2, bias=False), nn.BatchNorm2d(24), nn.ReLU(inplace=True))
+        in_ch = 3 * self.n_frames + 2
+        self.conv1 = nn.Sequential(nn.Conv2d(in_ch, 24, 5, stride=2, padding=2, bias=False), nn.BatchNorm2d(24), nn.ReLU(inplace=True))
         self.conv2 = nn.Sequential(nn.Conv2d(24, 48, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(48), nn.ReLU(inplace=True))
         self.conv3 = nn.Sequential(nn.Conv2d(48, 64, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(64), nn.ReLU(inplace=True))
         self.conv4 = nn.Sequential(nn.Conv2d(64, 64, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(64), nn.ReLU(inplace=True))
@@ -103,10 +109,12 @@ class WspEgoEncoder(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass: ``x (B, 3, 96, 128)`` in ``[0, 1]`` -> ``(B, 10)`` raw predictions.
+        """Forward pass: ``x (B, 3*n_frames, 96, 128)`` in ``[0, 1]`` -> ``(B, 10)`` raw predictions.
 
         Output columns: ``[cx_ego, cy_ego, ring_logit, vis_logit, dx_b, dy_b, sin_rel, cos_rel, u_b, v_b]``.
         """
+        if self.n_frames == 2 and x.shape[1] == 3:
+            x = torch.cat([x, x], dim=1)
         b = x.shape[0]
         coords = self.coord_grid.expand(b, -1, -1, -1)
         h1 = self.conv1(torch.cat([x, coords], dim=1))
@@ -123,14 +131,32 @@ class WspEgoEncoder(nn.Module):
         return torch.cat([out8, opp_uv], dim=-1)
 
     @torch.no_grad()
-    def predict_frame(self, frame_hwc_u8: np.ndarray, device: torch.device | str = "cpu") -> EgoObservation:
-        """Run single-frame inference on a uint8 RGB ``(H, W, 3)`` image (resizes if needed)."""
+    def predict_frame(
+        self,
+        frame_hwc_u8: np.ndarray,
+        device: torch.device | str = "cpu",
+        prev_frame_hwc_u8: np.ndarray | None = None,
+    ) -> EgoObservation:
+        """Run inference on uint8 RGB ``(H, W, 3)`` (and optional ``prev_frame`` for 2-frame encoders)."""
         img = frame_hwc_u8
         if img.shape[0] != self.img_h or img.shape[1] != self.img_w:
             img = preprocess_real_frame(img, self.img_w, self.img_h)
         if not img.flags.writeable:
             img = img.copy()
-        x = torch.from_numpy(img).to(device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+        x_curr = torch.from_numpy(img).to(device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+        if self.n_frames == 2:
+            if prev_frame_hwc_u8 is None:
+                x = torch.cat([x_curr, x_curr], dim=1)
+            else:
+                pimg = prev_frame_hwc_u8
+                if pimg.shape[0] != self.img_h or pimg.shape[1] != self.img_w:
+                    pimg = preprocess_real_frame(pimg, self.img_w, self.img_h)
+                if not pimg.flags.writeable:
+                    pimg = pimg.copy()
+                x_prev = torch.from_numpy(pimg).to(device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+                x = torch.cat([x_prev, x_curr], dim=1)
+        else:
+            x = x_curr
         raw = self.forward(x)[0].cpu().numpy()
         p_ring = float(1.0 / (1.0 + math.exp(-float(np.clip(raw[2], -30.0, 30.0)))))
         p_vis = float(1.0 / (1.0 + math.exp(-float(np.clip(raw[3], -30.0, 30.0)))))
@@ -166,6 +192,7 @@ def save_encoder(model: WspEgoEncoder, path: str | Path, meta: dict[str, Any] | 
         "state_dict": model.state_dict(),
         "img_h": model.img_h,
         "img_w": model.img_w,
+        "n_frames": model.n_frames,
         "meta": meta or {},
     }
     torch.save(payload, p)
@@ -173,8 +200,11 @@ def save_encoder(model: WspEgoEncoder, path: str | Path, meta: dict[str, Any] | 
 
 def load_encoder(path: str | Path, device: str | torch.device = "cpu") -> WspEgoEncoder:
     payload = torch.load(Path(path), map_location=device, weights_only=False)
-    model = WspEgoEncoder(img_h=int(payload.get("img_h", ENC_H)), img_w=int(payload.get("img_w", ENC_W)))
-    model.load_state_dict(payload["state_dict"], strict=True)
+    sd = payload["state_dict"]
+    in_ch = int(sd["conv1.0.weight"].shape[1])
+    n_frames = int(payload.get("n_frames", max(1, (in_ch - 2) // 3)))
+    model = WspEgoEncoder(img_h=int(payload.get("img_h", ENC_H)), img_w=int(payload.get("img_w", ENC_W)), n_frames=n_frames)
+    model.load_state_dict(sd, strict=True)
     model.to(device)
     model.eval()
     return model
@@ -184,10 +214,10 @@ def export_encoder(model: WspEgoEncoder, out_dir: str | Path) -> dict[str, str]:
     """Export trained encoder to TorchScript (always) and ONNX (when ``onnx`` is installed)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    model_cpu = WspEgoEncoder(model.img_h, model.img_w)
+    model_cpu = WspEgoEncoder(model.img_h, model.img_w, n_frames=model.n_frames)
     model_cpu.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
     model_cpu.eval()
-    dummy = torch.zeros(1, 3, model.img_h, model.img_w, dtype=torch.float32)
+    dummy = torch.zeros(1, 3 * model.n_frames, model.img_h, model.img_w, dtype=torch.float32)
 
     exported: dict[str, str] = {}
     ts_path = out / "wsp_encoder.ts"
@@ -275,6 +305,25 @@ def _sample_random_pose_pair(rng: np.random.Generator, ring_r: float) -> tuple[t
     return (ax, ay, ya), (-0.5 * ax, -0.5 * ay, float(rng.uniform(-math.pi, math.pi)))
 
 
+def _sample_close_occlusion_pair(rng: np.random.Generator, ring_r: float) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Sample close-contact & near-edge occlusion poses (17-34 cm) so c_ego stays accurate behind an opponent."""
+    u_r = float(rng.random())
+    ra = (ring_r - 0.03) * (0.35 + 0.65 * (u_r ** 0.5))  # bias toward mid-to-outer ring (0.28..0.76 m)
+    ang_a = float(rng.uniform(0.0, 2.0 * math.pi))
+    ax, ay = ra * math.cos(ang_a), ra * math.sin(ang_a)
+    ya = float(rng.uniform(-math.pi, math.pi))
+    for _ in range(25):
+        dist = float(rng.uniform(0.175, 0.34))
+        bearing = float(rng.uniform(-math.radians(42.0), math.radians(42.0)))
+        ang = ya + bearing
+        bx = ax + dist * math.cos(ang)
+        by = ay + dist * math.sin(ang)
+        if math.hypot(bx, by) <= ring_r + 0.04:
+            yb = float(rng.uniform(-math.pi, math.pi))
+            return (ax, ay, ya), (bx, by, yb)
+    return _sample_random_pose_pair(rng, ring_r)
+
+
 def _collect_worker(args: tuple[int, int, int, int, int, str]) -> str:
     worker_id, n_frames, seed, img_w, img_h, out_dir = args
     os.environ.setdefault("MUJOCO_GL", "egl")
@@ -293,32 +342,61 @@ def _collect_worker(args: tuple[int, int, int, int, int, str]) -> str:
     )
     sparring = ScriptedSumoOpponent(strength=0.85, vary_style=True)
 
+    # Store consecutive 2-frame Sim-only pairs: [prev_rgb, curr_rgb] (never any real footage!)
+    prev_imgs = np.empty((n_frames, img_h, img_w, 3), dtype=np.uint8)
     imgs = np.empty((n_frames, img_h, img_w, 3), dtype=np.uint8)
     labels = np.empty((n_frames, LABEL_DIM), dtype=np.float32)
 
-    n_random = n_frames // 2
+    n_random = int(0.30 * n_frames)
+    n_occ = int(0.20 * n_frames)
     idx = 0
     ep_seed = seed + worker_id * 10000
     try:
-        # Part 1: 50% diverse randomized poses (25 poses per full scene randomization)
+        # Part 1 (30%): diverse randomized poses stepped forward 1-2 MuJoCo ticks for true 50 ms optical flow
         while idx < n_random:
             env.reset(seed=ep_seed)
             ep_seed += 1
-            batch = min(25, n_random - idx)
+            batch = min(16, n_random - idx)
             for _ in range(batch):
                 pa, pb = _sample_random_pose_pair(rng, env.ring_radius)
-                # Random realistic yaw rate for motion blur even on static placements
                 yr = float(rng.normal(0.0, 4.5)) if rng.random() < 0.55 else 0.0
-                obs, lbl = env.render_pose(pa, pb, yaw_rate_a=yr)
-                imgs[idx] = obs
-                labels[idx] = _pack_label(lbl)
+                obs0, _ = env.render_pose(pa, pb, yaw_rate_a=yr)
+                # Real 50 ms MuJoCo step gives authentic 2-frame visual motion + blur
+                u_a = rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
+                u_b = rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
+                env._duty["bot_a"] = u_a.astype(np.float64)
+                env._duty["bot_b"] = u_b.astype(np.float64)
+                obs1, _, _, _, _ = env.step_both(u_a, u_b)
+                prev_imgs[idx] = obs0
+                imgs[idx] = obs1
+                labels[idx] = _pack_label(env.get_ego_labels("bot_a"))
                 idx += 1
 
-        # Part 2: 50% dynamic MuJoCo combat rollouts (motion blur, ramming, close-up occlusions)
+        # Part 2 (20%): targeted close-contact & near-edge ring occlusion bursts (teaches c_ego behind opponents!)
+        while idx < n_random + n_occ:
+            env.reset(seed=ep_seed)
+            ep_seed += 1
+            batch = min(10, n_random + n_occ - idx)
+            for _ in range(batch):
+                pa, pb = _sample_close_occlusion_pair(rng, env.ring_radius)
+                obs_prev, _ = env.render_pose(pa, pb, yaw_rate_a=0.0)
+                u_a = rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
+                u_b = rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
+                env._duty["bot_a"] = u_a.astype(np.float64)
+                env._duty["bot_b"] = u_b.astype(np.float64)
+                obs_curr, _, _, _, _ = env.step_both(u_a, u_b)
+                prev_imgs[idx] = obs_prev
+                imgs[idx] = obs_curr
+                labels[idx] = _pack_label(env.get_ego_labels("bot_a"))
+                idx += 1
+
+        # Part 3 (50%): dynamic MuJoCo combat rollouts (true consecutive frames, clashes, edge saves & motion blur)
         while idx < n_frames:
             obs, _ = env.reset(seed=ep_seed)
             ep_seed += 1
             sparring.reset(rng)
+            prev_obs = obs
+            prev_imgs[idx] = prev_obs
             imgs[idx] = obs
             labels[idx] = _pack_label(env.get_ego_labels("bot_a"))
             idx += 1
@@ -326,20 +404,22 @@ def _collect_worker(args: tuple[int, int, int, int, int, str]) -> str:
             while not done and idx < n_frames:
                 sa = env._get_bot_state(env._bot_a_body_id)
                 sb = env._get_bot_state(env._bot_b_body_id)
-                if rng.random() < 0.12:
+                if rng.random() < 0.14:
                     act = rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
                 else:
                     act = sparring.act(None, sa, sb, env.ring_radius)
                 obs, _, term, trunc, _ = env.step(act)
                 done = term or trunc
+                prev_imgs[idx] = prev_obs
                 imgs[idx] = obs
                 labels[idx] = _pack_label(env.get_ego_labels("bot_a"))
+                prev_obs = obs
                 idx += 1
     finally:
         env.close()
 
     shard_path = Path(out_dir) / f"shard_{worker_id:02d}.npz"
-    np.savez(shard_path, images=imgs, labels=labels)
+    np.savez(shard_path, prev_images=prev_imgs, images=imgs, labels=labels)
     return str(shard_path)
 
 
@@ -375,11 +455,18 @@ def collect_mix_dataset(
 # ======================================================================
 
 class EgoDataset(Dataset):
-    """In-memory dataset with exact horizontal-flip symmetry & Sim2Real photometric augmentations."""
+    """In-memory 2-frame dataset with consistent horizontal-flip symmetry & Sim2Real photometric augmentations."""
 
-    def __init__(self, images: np.ndarray, labels: np.ndarray, augment: bool = True) -> None:
-        self.images = images  # (N, H, W, 3) uint8
-        self.labels = labels  # (N, 10) float32
+    def __init__(
+        self,
+        images: np.ndarray,
+        labels: np.ndarray,
+        prev_images: np.ndarray | None = None,
+        augment: bool = True,
+    ) -> None:
+        self.images = images            # (N, H, W, 3) uint8
+        self.prev_images = prev_images  # (N, H, W, 3) uint8 or None (legacy 1-frame)
+        self.labels = labels            # (N, 10) float32
         self.augment = bool(augment)
 
     def __len__(self) -> int:
@@ -388,25 +475,39 @@ class EgoDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         img = self.images[idx].astype(np.float32) * (1.0 / 255.0)
         lbl = self.labels[idx].copy()
+        two_frame = self.prev_images is not None
+        if two_frame:
+            # 8% duplicate-frame dropout teaches robust t=0 single-frame fallback
+            if self.augment and np.random.random() < 0.08:
+                prev = img.copy()
+            else:
+                prev = self.prev_images[idx].astype(np.float32) * (1.0 / 255.0)
 
         if self.augment:
-            # 1. Exact horizontal-flip symmetry (doubles dataset & removes L/R bias)
+            # 1. Exact horizontal-flip symmetry applied consistently to BOTH frames
             if np.random.random() < 0.5:
                 img = img[:, ::-1, :].copy()
+                if two_frame:
+                    prev = prev[:, ::-1, :].copy()
                 lbl[1] = -lbl[1]          # cy_ego
                 lbl[5] = -lbl[5]          # dy_b
                 lbl[6] = -lbl[6]          # sin_rel
                 lbl[8] = 1.0 - lbl[8]     # u_b
 
-            # 2. Strong Sim2Real photometric jitter (brightness, contrast, gamma, RGB tint)
+            # 2. Consistent Sim2Real photometric jitter (brightness, contrast, gamma, RGB tint)
             if np.random.random() < 0.85:
                 gain = np.random.uniform(0.75, 1.28)
                 bias = np.random.uniform(-0.07, 0.07)
                 rgb_tint = np.random.uniform(0.90, 1.12, size=(1, 1, 3)).astype(np.float32)
-                img = img * (gain * rgb_tint) + bias
+                scale = gain * rgb_tint
+                img = img * scale + bias
+                if two_frame:
+                    prev = prev * scale + bias
                 if np.random.random() < 0.4:
                     gamma = np.random.uniform(0.80, 1.25)
                     img = np.power(np.clip(img, 1e-4, 1.0), gamma)
+                    if two_frame:
+                        prev = np.power(np.clip(prev, 1e-4, 1.0), gamma)
 
             # 3. Subtle lighting gradient / floor glare simulation
             if np.random.random() < 0.35:
@@ -415,12 +516,17 @@ class EgoDataset(Dataset):
                 gy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
                 ang = np.random.uniform(0.0, 2.0 * math.pi)
                 amp = np.random.uniform(-0.10, 0.10)
-                img = img + amp * (math.cos(ang) * gx + math.sin(ang) * gy)[..., None]
+                grad = amp * (math.cos(ang) * gx + math.sin(ang) * gy)[..., None]
+                img = img + grad
+                if two_frame:
+                    prev = prev + grad
 
-            # 4. Sensor noise
+            # 4. Independent per-frame sensor noise
             if np.random.random() < 0.65:
                 std = np.random.uniform(0.004, 0.030)
                 img = img + np.random.normal(0.0, std, img.shape).astype(np.float32)
+                if two_frame:
+                    prev = prev + np.random.normal(0.0, std, prev.shape).astype(np.float32)
 
             # 5. Random small distractor cutout (feet, cables, reflections)
             if np.random.random() < 0.25:
@@ -429,11 +535,20 @@ class EgoDataset(Dataset):
                 cw = int(np.random.randint(8, 26))
                 y0 = int(np.random.randint(0, h - ch))
                 x0 = int(np.random.randint(0, w - cw))
-                img[y0 : y0 + ch, x0 : x0 + cw] = np.random.uniform(0.05, 0.85, size=(1, 1, 3)).astype(np.float32)
+                patch = np.random.uniform(0.05, 0.85, size=(1, 1, 3)).astype(np.float32)
+                img[y0 : y0 + ch, x0 : x0 + cw] = patch
+                if two_frame and np.random.random() < 0.5:
+                    prev[y0 : y0 + ch, x0 : x0 + cw] = patch
 
             img = np.clip(img, 0.0, 1.0)
+            if two_frame:
+                prev = np.clip(prev, 0.0, 1.0)
 
-        x = torch.from_numpy(np.ascontiguousarray(img.transpose(2, 0, 1)))
+        if two_frame:
+            stacked = np.concatenate([prev.transpose(2, 0, 1), img.transpose(2, 0, 1)], axis=0)
+            x = torch.from_numpy(np.ascontiguousarray(stacked))
+        else:
+            x = torch.from_numpy(np.ascontiguousarray(img.transpose(2, 0, 1)))
         y = torch.from_numpy(lbl)
         return x, y
 
@@ -468,16 +583,22 @@ def _encoder_loss(pred: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tenso
     return total, stats
 
 
-def load_dataset_shards(dataset_dir: str | Path) -> tuple[np.ndarray, np.ndarray]:
+def load_dataset_shards(dataset_dir: str | Path) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     shards = sorted(Path(dataset_dir).glob("shard_*.npz"))
     if not shards:
         raise FileNotFoundError(f"No shard_*.npz files found in {dataset_dir}")
-    imgs_list, lbls_list = [], []
+    imgs_list, prev_list, lbls_list = [], [], []
+    has_prev = True
     for sp in shards:
         d = np.load(sp)
         imgs_list.append(d["images"])
         lbls_list.append(d["labels"])
-    return np.concatenate(imgs_list, axis=0), np.concatenate(lbls_list, axis=0)
+        if "prev_images" in d:
+            prev_list.append(d["prev_images"])
+        else:
+            has_prev = False
+    prev_all = np.concatenate(prev_list, axis=0) if (has_prev and prev_list) else None
+    return np.concatenate(imgs_list, axis=0), np.concatenate(lbls_list, axis=0), prev_all
 
 
 def train_encoder(
@@ -489,24 +610,25 @@ def train_encoder(
     device: str = "auto",
     seed: int = 42,
 ) -> tuple[WspEgoEncoder, dict[str, float]]:
-    """Train ``WspEgoEncoder`` on a Mix-Dataset, save best weights, and export TorchScript/ONNX."""
+    """Train ``WspEgoEncoder`` on a Sim-only Mix-Dataset, save best weights, and export TorchScript/ONNX."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
 
-    images, labels = load_dataset_shards(dataset_dir)
+    images, labels, prev_images = load_dataset_shards(dataset_dir)
+    n_frames = 2 if prev_images is not None else 1
     n = len(images)
     perm = np.random.default_rng(seed).permutation(n)
     n_val = max(1, int(0.10 * n))
     va_idx, tr_idx = perm[:n_val], perm[n_val:]
 
-    ds_tr = EgoDataset(images[tr_idx], labels[tr_idx], augment=True)
-    ds_va = EgoDataset(images[va_idx], labels[va_idx], augment=False)
+    ds_tr = EgoDataset(images[tr_idx], labels[tr_idx], prev_images[tr_idx] if prev_images is not None else None, augment=True)
+    ds_va = EgoDataset(images[va_idx], labels[va_idx], prev_images[va_idx] if prev_images is not None else None, augment=False)
     dl_tr = DataLoader(ds_tr, batch_size=batch_size, shuffle=True, num_workers=min(4, os.cpu_count() or 1), pin_memory=(dev.type == "cuda"))
     dl_va = DataLoader(ds_va, batch_size=batch_size, shuffle=False, num_workers=min(2, os.cpu_count() or 1), pin_memory=(dev.type == "cuda"))
 
-    model = WspEgoEncoder(img_h=images.shape[1], img_w=images.shape[2]).to(dev)
-    print(f"Training WspEgoEncoder ({count_parameters(model):,} params) on {dev} | train={len(ds_tr)} val={len(ds_va)}")
+    model = WspEgoEncoder(img_h=images.shape[1], img_w=images.shape[2], n_frames=n_frames).to(dev)
+    print(f"Training {n_frames}-frame WspEgoEncoder ({count_parameters(model):,} params) on {dev} | train={len(ds_tr)} val={len(ds_va)}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.02)
@@ -670,26 +792,36 @@ def render_real_recording_overlay(
     step = max(1, int(stride))
 
     for rdir in run_dirs:
-        raw_frames: list[np.ndarray] = []
+        # Keep genuine consecutive ~50ms frame pairs (prev_raw, curr_raw) even when subsampling output video!
+        raw_pairs: list[tuple[np.ndarray, np.ndarray]] = []
         vid_path = (rdir / "video.mkv") if (rdir / "video.mkv").exists() else (rdir / "video.mp4")
         if vid_path.exists():
             reader = imageio.get_reader(str(vid_path))
             try:
+                prev_raw: np.ndarray | None = None
                 for idx, frm in enumerate(reader):
-                    if idx % step != 0:
-                        continue
-                    raw_frames.append(np.asarray(frm[..., :3], dtype=np.uint8))
-                    if len(raw_frames) >= max_frames_per_run:
-                        break
+                    curr_raw = np.asarray(frm[..., :3], dtype=np.uint8)
+                    if idx % step == 0:
+                        raw_pairs.append((prev_raw if prev_raw is not None else curr_raw, curr_raw))
+                        if len(raw_pairs) >= max_frames_per_run:
+                            break
+                    prev_raw = curr_raw
             finally:
                 reader.close()
         else:
-            jpgs = sorted((rdir / "frames").glob("*.jpg"))[::step][:max_frames_per_run]
-            raw_frames = [np.asarray(Image.open(jp).convert("RGB"), dtype=np.uint8) for jp in jpgs]
+            all_jpgs = sorted((rdir / "frames").glob("*.jpg"))
+            for idx in range(0, len(all_jpgs), step):
+                curr_raw = np.asarray(Image.open(all_jpgs[idx]).convert("RGB"), dtype=np.uint8)
+                prev_idx = max(0, idx - 1)
+                prev_raw = np.asarray(Image.open(all_jpgs[prev_idx]).convert("RGB"), dtype=np.uint8)
+                raw_pairs.append((prev_raw, curr_raw))
+                if len(raw_pairs) >= max_frames_per_run:
+                    break
 
-        for raw_rgb in raw_frames:
+        for prev_rgb, raw_rgb in raw_pairs:
+            prev_128 = preprocess_real_frame(prev_rgb, encoder.img_w, encoder.img_h)
             obs_128 = preprocess_real_frame(raw_rgb, encoder.img_w, encoder.img_h)
-            pred = encoder.predict_frame(obs_128, device=device)
+            pred = encoder.predict_frame(obs_128, device=device, prev_frame_hwc_u8=prev_128)
 
             left = Image.fromarray(raw_rgb).resize((cam_w, cam_h), Image.Resampling.BILINEAR)
             draw = ImageDraw.Draw(left)

@@ -49,9 +49,12 @@ class EgoObservation:
 class OnlineEstimate:
     """Online-adapted physics & opponent behavior parameters (inferred strictly from residuals)."""
 
-    own_drive: float = 1.0         # our effective battery/grip scale in [0.65, 1.45]
-    opp_drive: float = 1.0         # opponent speed scale in [0.65, 1.35]
-    opp_resistance: float = 1.0    # effective m_b / m_a push resistance in [0.45, 3.0]
+    own_drive: float = 1.0         # our effective battery/motor speed scale in [0.65, 1.45]
+    own_grip: float = 1.0          # our effective floor friction / traction scale in [0.55, 1.55]
+    motor_trim: float = 0.0        # inferred L/R motor asymmetry in [-0.18, +0.18] (+ = left motor stronger)
+    opp_drive: float = 1.0         # opponent speed scale in [0.65, 1.40]
+    opp_resistance: float = 1.0    # effective m_b / m_a push resistance in [0.45, 2.5]
+    opp_reach: float = 0.0         # additive contact pad delta [m] in [-0.025, +0.025] (shell vs jetbot_ram)
     opp_charge: float = 0.45       # opponent forward charging intensity in [0.0, 1.0]
     opp_steer: float = 0.50        # opponent pursuit steering gain in [0.0, 1.0]
     yaw_block: float = 0.0         # inferred physical turn jam in [-1, +1] (+1=left turn jammed, -1=right jammed)
@@ -310,8 +313,11 @@ class SumoBeliefObserver:
             u_b,
             self.wm,
             own_drive=self.online.own_drive,
+            own_grip=self.online.own_grip,
+            motor_trim=self.online.motor_trim,
             opp_drive=self.online.opp_drive,
             opp_resistance=self.online.opp_resistance,
+            opp_reach=self.online.opp_reach,
         )[0]
         return s_next
 
@@ -328,8 +334,11 @@ class SumoBeliefObserver:
             np.zeros((1, 2), dtype=np.float64),
             self.wm,
             own_drive=self.online.own_drive,
+            own_grip=self.online.own_grip,
+            motor_trim=self.online.motor_trim,
             opp_drive=1.0,
             opp_resistance=1.0,
+            opp_reach=0.0,
         )[0]
 
     def _infer_push_explanation(
@@ -562,19 +571,45 @@ class SumoBeliefObserver:
         # Record (ax, ay, bx, by) history for noise-immune multi-step push & stalemate velocity checks
         self._ab_pos_hist.append((float(s_meas[0]), float(s_meas[1]), float(s_meas[7]), float(s_meas[8])))
 
-        # 1. Own drive scale (battery / floor grip) strictly during free driving
+        # 1. Own drive (battery/top-speed), own_grip (floor friction/traction) & motor_trim (L/R asymmetry) in free space
         if trust_a and in_free_space:
             sa_m, ca_m = s_meas[2], s_meas[3]
-            vf_obs = ca_m * s_meas[4] + sa_m * s_meas[5]
-            vf_pred = ca_m * s_pred[4] + sa_m * s_pred[5]
-            if abs(fa) > 0.35 and abs(vf_pred) > 0.22 and (vf_obs * vf_pred > 0.0):
+            vf_prev = float(s_prev[3] * s_prev[4] + s_prev[2] * s_prev[5])
+            vf_obs = float(ca_m * s_meas[4] + sa_m * s_meas[5])
+            vf_pred = float(ca_m * s_pred[4] + sa_m * s_pred[5])
+            vl_obs = float(-sa_m * s_meas[4] + ca_m * s_meas[5])
+            vl_pred = float(-sa_m * s_pred[4] + ca_m * s_pred[5])
+
+            # 1a. Steady-speed motor/battery scale -> own_drive
+            if abs(fa) > 0.35 and abs(vf_pred) > 0.24 and (vf_obs * vf_pred > 0.0):
                 ratio_v = float(np.clip(self.online.own_drive * (vf_obs / vf_pred), 0.65, 1.45))
                 self.online.own_drive = 0.92 * self.online.own_drive + 0.08 * ratio_v
             if abs(ta) > 0.30 and abs(s_pred[6]) > 1.8 and (s_meas[6] * s_pred[6] > 0.0):
                 ratio_w = float(np.clip(self.online.own_drive * (s_meas[6] / s_pred[6]), 0.65, 1.45))
                 self.online.own_drive = 0.94 * self.online.own_drive + 0.06 * ratio_w
 
-        # 2. Opponent active charge & pursuit steering during non-contact visibility
+            # 1b. Floor traction / friction scale -> own_grip (from transient accel/braking & lateral skid!)
+            dt = self.wm.dt
+            af_obs = (vf_obs - vf_prev) / dt
+            af_pred = (vf_pred - vf_prev) / dt
+            if abs(af_pred) > 2.2 and (af_obs * af_pred > 0.0):
+                grip_obs = float(np.clip(self.online.own_grip * (af_obs / af_pred), 0.55, 1.55))
+                self.online.own_grip = 0.92 * self.online.own_grip + 0.08 * grip_obs
+            if abs(vl_obs) > 0.14 and abs(vf_obs) > 0.28 and abs(s_meas[6]) > 1.5:
+                # More lateral slide than predicted -> lower floor grip; tighter cornering -> higher floor grip
+                skid_ratio = (abs(vl_pred) + 0.12) / (abs(vl_obs) + 0.12)
+                grip_lat = float(np.clip(self.online.own_grip * skid_ratio, 0.55, 1.55))
+                self.online.own_grip = 0.94 * self.online.own_grip + 0.06 * grip_lat
+
+            # 1c. L/R motor asymmetry -> motor_trim (unexplained yaw pull while commanding straight drive!)
+            if abs(fa) > 0.45 and abs(ta) < 0.18 and abs(vf_obs) > 0.25:
+                w_err = float(s_meas[6] - s_pred[6])
+                # Positive motor_trim makes left motor stronger -> pulls CW (-yaw) when driving forward (+fa)
+                denom = max(abs(fa) * self.online.own_drive * self.wm.w_max, 2.0)
+                d_trim = float(np.clip(-w_err / denom * (1.0 if fa > 0.0 else -1.0), -0.05, 0.05))
+                self.online.motor_trim = float(np.clip(self.online.motor_trim + 0.10 * d_trim, -0.18, 0.18))
+
+        # 2. Opponent active speed (opp_drive), charge & pursuit steering during non-contact visibility
         if trust_b and not in_contact:
             sb_m, cb_m = s_meas[9], s_meas[10]
             vf_b = cb_m * s_meas[11] + sb_m * s_meas[12]
@@ -584,28 +619,40 @@ class SumoBeliefObserver:
             cos_e = (cb_m * dab_x + sb_m * dab_y) / d_safe
             sin_e = (-sb_m * dab_x + cb_m * dab_y) / d_safe
 
+            # Infer opponent top-speed / motor scale (opp_drive) when opponent is actively moving
+            if vf_b > 0.35 and cos_e > 0.35:
+                drv_obs = float(np.clip(vf_b / max(0.82 * self.wm.v_max, 0.25), 0.65, 1.40))
+                self.online.opp_drive = 0.90 * self.online.opp_drive + 0.10 * drv_obs
+
             if cos_e > 0.25:
                 v_close = (s_meas[11] * dab_x + s_meas[12] * dab_y) / d_safe
-                charge_obs = float(np.clip(max(vf_b, v_close) / max(0.82 * self.wm.v_max, 0.2), 0.0, 1.0))
+                charge_obs = float(np.clip(max(vf_b, v_close) / max(0.82 * self.online.opp_drive * self.wm.v_max, 0.2), 0.0, 1.0))
                 self.online.opp_charge = 0.72 * self.online.opp_charge + 0.28 * charge_obs
             elif math.hypot(s_meas[11], s_meas[12]) < 0.06:
                 self.online.opp_charge *= 0.90
 
             if abs(sin_e) > 0.18:
                 steer_dir = s_meas[13] * (1.0 if sin_e >= 0.0 else -1.0)
-                steer_obs = float(np.clip(steer_dir / max(0.55 * self.wm.w_max, 1.0), 0.0, 1.0))
+                steer_obs = float(np.clip(steer_dir / max(0.55 * self.online.opp_drive * self.wm.w_max, 1.0), 0.0, 1.0))
                 self.online.opp_steer = 0.80 * self.online.opp_steer + 0.20 * steer_obs
             elif abs(s_meas[13]) < 0.35 and math.hypot(s_meas[11], s_meas[12]) < 0.06:
                 self.online.opp_steer *= 0.90
 
-        # 3. Opponent push resistance & nose-to-nose deadlock detection across full ramp-to-ramp reach (~0.295 m)
-        wm_reach = self.wm.hx + self.wm.r_pad + 2.0 * self.wm.x_off + 0.005
+        # 3. Opponent push resistance, contact-reach adaptation (shell vs ram) & nose-to-nose deadlock detection
+        wm_reach = self.wm.hx + float(np.clip(self.wm.r_pad + self.online.opp_reach, 0.055, 0.115)) + 2.0 * self.wm.x_off + 0.005
         contact_reach = max(wm_reach, 0.295)
         if trust_a and trust_b and dist < contact_reach and dist > 1e-3:
             nx, ny = dx / dist, dy / dist  # unit vector from A toward B
             va_pred_n = s_pred[4] * nx + s_pred[5] * ny
             vb_pred_n = s_pred[11] * nx + s_pred[12] * ny
             push_intent = fa * (s_meas[3] * nx + s_meas[2] * ny)
+
+            # Adapt opp_reach when clear head-on contact occurs earlier (jetbot_ram ~0.275 m) or later (shell ~0.215 m)
+            cos_h2h = (s_meas[3] * nx + s_meas[2] * ny) * (-(s_meas[10] * nx + s_meas[9] * ny))
+            if cos_h2h > 0.65 and push_intent > 0.30 and (va_pred_n - (s_meas[4] * nx + s_meas[5] * ny)) > 0.12:
+                nom_nose = self.wm.hx + self.wm.r_pad + 2.0 * self.wm.x_off
+                target_reach = float(np.clip(dist - nom_nose, -0.025, 0.025))
+                self.online.opp_reach = 0.85 * self.online.opp_reach + 0.15 * target_reach
 
             # In vision mode, use a 4-step (0.20 s) displacement window for normal push velocity!
             # Eliminates false HEAVY OVERPOWER spikes from 1-frame close-contact ring occlusion glitches.
@@ -953,7 +1000,11 @@ class SumoBeliefObserver:
             "entropy_norm": self.grid.entropy_norm(),
             "certainty": self.grid.certainty(),
             "own_drive": self.online.own_drive,
+            "own_grip": self.online.own_grip,
+            "motor_trim": self.online.motor_trim,
+            "opp_drive": self.online.opp_drive,
             "opp_resistance": self.online.opp_resistance,
+            "opp_reach": self.online.opp_reach,
             "opp_charge": self.online.opp_charge,
             "opp_steer": self.online.opp_steer,
             "yaw_block": self.online.yaw_block,

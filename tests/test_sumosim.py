@@ -288,9 +288,16 @@ def test_wsp_world_model_parity_and_mini_sysid(tmp_path: Path) -> None:
         torch.tensor(ua, dtype=torch.float64),
         torch.tensor(ub, dtype=torch.float64),
         own_drive=1.1,
+        own_grip=0.75,
+        motor_trim=0.08,
+        opp_drive=1.12,
         opp_resistance=1.7,
+        opp_reach=0.012,
     ).detach().numpy()
-    s_n = wm_step_numpy_batch(s_np, ua, ub, p, own_drive=1.1, opp_resistance=1.7)
+    s_n = wm_step_numpy_batch(
+        s_np, ua, ub, p,
+        own_drive=1.1, own_grip=0.75, motor_trim=0.08, opp_drive=1.12, opp_resistance=1.7, opp_reach=0.012,
+    )
     assert float(np.max(np.abs(s_t - s_n))) < 1e-6
 
     data = collect_sysid_rollouts(n_episodes=6, steps_per_ep=18, seed=7)
@@ -408,27 +415,50 @@ def test_wsp_encoder_architecture_and_export(tmp_path: Path) -> None:
     from sumosim.wsp_encoder import WspEgoEncoder, _encoder_loss, count_parameters, export_encoder, load_encoder, save_encoder
 
     enc = WspEgoEncoder()
+    assert enc.n_frames == 2
     assert count_parameters(enc) < 250_000
-    x = torch.rand(4, 3, 96, 128)
+    x6 = torch.rand(4, 6, 96, 128)
+    x3 = torch.rand(4, 3, 96, 128)
     y = torch.zeros(4, 10)
     y[:, 2] = 1.0
     y[:, 3] = 1.0
     y[:, 7] = 1.0
-    out = enc(x)
+    out = enc(x6)
     assert out.shape == (4, 10)
+    assert enc(x3).shape == (4, 10)
     loss, _ = _encoder_loss(out, y)
     assert torch.isfinite(loss)
 
-    pred = enc.predict_frame(np.zeros((96, 128, 3), dtype=np.uint8))
+    f0 = np.zeros((96, 128, 3), dtype=np.uint8)
+    pred = enc.predict_frame(f0, prev_frame_hwc_u8=f0)
     assert 0.0 <= pred.p_vis <= 1.0 and 0.0 <= pred.p_ring <= 1.0
 
     ckpt = tmp_path / "enc.pt"
     enc.eval()
     save_encoder(enc, ckpt)
     reloaded = load_encoder(ckpt)
-    assert torch.allclose(enc(x), reloaded(x), atol=1e-5)
+    assert reloaded.n_frames == 2
+    assert torch.allclose(enc(x6), reloaded(x6), atol=1e-5)
     exported = export_encoder(reloaded, tmp_path / "export")
     assert Path(exported["torchscript"]).exists()
+
+
+def test_wsp_uncertainty_center_seeking() -> None:
+    """When opponent position is uncertain (low certainty), planner steers inward toward arena center."""
+    from sumosim.wsp_belief import CircularBeliefGrid, OnlineEstimate
+    from sumosim.wsp_planner import WspSumoPlanner
+    from sumosim.wsp_wm import WmParams
+
+    grid = CircularBeliefGrid()
+    grid.reset()
+    planner = WspSumoPlanner(WmParams())
+    s0 = np.array([0.55, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0,  -0.3, 0.3, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    u0 = np.zeros(2, dtype=np.float64)
+    ah = np.array([0.55, 0.0], dtype=np.float64)
+    planner.plan(s0, u0, u0, ah, ah, OnlineEstimate(), grid.certainty(), grid.active_xy, grid.prob)
+    r_start = float(np.hypot(*planner.last_traj_a[0]))
+    r_end = float(np.hypot(*planner.last_traj_a[-1]))
+    assert r_end < r_start - 0.15, f"Expected center-seeking under uncertainty, got {r_start:.2f} -> {r_end:.2f}"
 
 
 def test_wsp_end_to_end_overlay_and_ppo_v4_baseline() -> None:

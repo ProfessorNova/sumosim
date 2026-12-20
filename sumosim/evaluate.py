@@ -57,6 +57,7 @@ class WspController:
         self.observer = SumoBeliefObserver(wm_params=wm_params, ring_radius=ring_radius)
         self.planner = WspSumoPlanner(wm_params=wm_params, cfg=planner_cfg)
         self.last_ego_obs: EgoObservation | None = None
+        self._prev_obs_rgb: np.ndarray | None = None
         self.last_plan_ms: float = 0.0
         self.last_enc_ms: float = 0.0
         self.last_action: np.ndarray = np.zeros(2, dtype=np.float32)
@@ -65,6 +66,7 @@ class WspController:
         self.observer.reset()
         self.planner.reset()
         self.last_ego_obs = None
+        self._prev_obs_rgb = None
         self.last_plan_ms = 0.0
         self.last_enc_ms = 0.0
         self.last_action = np.zeros(2, dtype=np.float32)
@@ -73,7 +75,8 @@ class WspController:
         if self.mode == "vision":
             assert self.encoder is not None
             t0 = time.perf_counter()
-            ego = self.encoder.predict_frame(obs_rgb, device=self.device)
+            ego = self.encoder.predict_frame(obs_rgb, device=self.device, prev_frame_hwc_u8=self._prev_obs_rgb)
+            self._prev_obs_rgb = obs_rgb.copy()
             self.last_enc_ms = (time.perf_counter() - t0) * 1000.0
             self.last_ego_obs = ego
             self.observer.update_from_ego(ego)
@@ -331,14 +334,14 @@ def compose_diagnostic_frame(
         draw, tx, ty, bar_w, 8,
         (diag["own_drive"] - 0.65) / 0.80,
         (80, 220, 120),
-        f"WM own_drive: {diag['own_drive']:.2f}x | opp_res: {diag['opp_resistance']:.2f}x",
+        f"drv:{diag['own_drive']:.2f}x grip:{diag.get('own_grip', 1.0):.2f}x trim:{diag.get('motor_trim', 0.0):+.2f} | res:{diag['opp_resistance']:.2f}x",
     )
     ty += 24
     _draw_bar(
         draw, tx, ty, bar_w, 8,
         diag["opp_charge"],
         (245, 195, 65),
-        f"WM opp_charge={diag['opp_charge']:.2f}  opp_steer={diag['opp_steer']:.2f}",
+        f"opp chg:{diag['opp_charge']:.2f} str:{diag['opp_steer']:.2f} spd:{diag.get('opp_drive', 1.0):.2f}x rch:{100*diag.get('opp_reach', 0.0):+.1f}cm",
     )
 
     # Mini plot of planned motor duties u_L (green), u_R (cyan) over the next 0.80 s
