@@ -54,6 +54,7 @@ class OnlineEstimate:
     opp_resistance: float = 1.0    # effective m_b / m_a push resistance in [0.45, 3.0]
     opp_charge: float = 0.45       # opponent forward charging intensity in [0.0, 1.0]
     opp_steer: float = 0.50        # opponent pursuit steering gain in [0.0, 1.0]
+    yaw_block: float = 0.0         # inferred physical turn jam in [-1, +1] (+1=left turn jammed, -1=right jammed)
 
 
 class CircularBeliefGrid:
@@ -235,12 +236,18 @@ class SumoBeliefObserver:
         self._last_ego_obs: EgoObservation | None = None
         self._last_p_vis: float = 0.0
         self._a_pos_hist: deque[np.ndarray] = deque(maxlen=4)
-        # Tactile external push-force inference (4-step 0.20 s window -> 32x lower camera noise!)
+        # Tactile external push-force & blocked-turn T-bone inference (4-step 0.20 s window)
         self.f_ext = np.zeros(2, dtype=np.float64)   # unexplained external acceleration on bot_a [m/s^2]
         self.tau_ext: float = 0.0                    # unexplained external yaw acceleration [rad/s^2]
         self.blind_hit: bool = False                 # True when tactile residual localizes an out-of-FOV push
+        self.tbone_pin: bool = False                 # True when blocked-turn / lateral slide detects a 90-deg side pin
         self._blind_streak: int = 0
-        self._disp_err_buf: deque[np.ndarray] = deque(maxlen=4)
+        self._pin_streak: int = 0
+        self._pin_side: int = 0                      # +1 = opponent pinning our left (+90 deg), -1 = right (-90 deg)
+        self._stalemate_steps: int = 0
+        self._resist_streak: int = 0
+        self._ab_pos_hist: deque[tuple[float, float, float, float]] = deque(maxlen=10)
+        self._dv_err_buf: deque[np.ndarray] = deque(maxlen=4)
         self.opp_intent: str = "SCANNING"
 
     def reset(self) -> None:
@@ -262,8 +269,14 @@ class SumoBeliefObserver:
         self.f_ext = np.zeros(2, dtype=np.float64)
         self.tau_ext = 0.0
         self.blind_hit = False
+        self.tbone_pin = False
         self._blind_streak = 0
-        self._disp_err_buf.clear()
+        self._pin_streak = 0
+        self._pin_side = 0
+        self._stalemate_steps = 0
+        self._resist_streak = 0
+        self._ab_pos_hist.clear()
+        self._dv_err_buf.clear()
         self.opp_intent = "SCANNING"
 
     def record_action(self, u_a: np.ndarray) -> None:
@@ -336,10 +349,12 @@ class SumoBeliefObserver:
           2. Opponent active thrust direction & charging intent (diff-drive bots push along their heading!)
         """
         self.blind_hit = False
+        self.tbone_pin = False
         if not trust_a:
             self.f_ext *= 0.75
             self.tau_ext *= 0.75
             self._blind_streak = 0
+            self._pin_streak = 0
             self._classify_intent(s_curr, opp_visible)
             return s_curr
 
@@ -353,35 +368,100 @@ class SumoBeliefObserver:
             self.f_ext[0] = 0.50 * self.f_ext[0] + 0.50 * fx_raw
             self.f_ext[1] = 0.50 * self.f_ext[1] + 0.50 * fy_raw
         else:
-            # Vision mode: integrate unexplained displacement over a 4-step (0.20 s) window!
-            # Reduces camera-encoder noise amplification by 32x vs 1-step 2*dp/dt^2.
-            self._disp_err_buf.append(np.array([s_curr[0] - s_free[0], s_curr[1] - s_free[1]], dtype=np.float64))
-            n_win = len(self._disp_err_buf)
-            if n_win >= 2:
-                sum_err = np.sum(self._disp_err_buf, axis=0)
-                t_win = n_win * dt
-                # Over window t_win, sustained external accel f yields accumulated 1-step pos residuals ~ 0.5*n*f*dt^2
-                # plus velocity shift: sum(dp_obs - dp_free) ~ 0.5 * f * t_win * dt -> f = 2 * sum_err / (t_win * dt)
-                # Note: since each step restarts from s_prev (which already contains accumulated v),
-                # each step's (p_curr - p_free) = 0.5 * f * dt^2, while (v_curr - v_free) = f * dt!
-                # Mean velocity innovation over the 4-step window is therefore clean & exact:
-                f_win = (sum_err / (0.5 * n_win * dt * dt)) * 0.25 + np.array([s_curr[4] - s_free[4], s_curr[5] - s_free[5]]) / max(t_win, dt)
-                f_win = np.clip(f_win, -16.0, 16.0)
-                self.f_ext = 0.65 * self.f_ext + 0.35 * f_win
+            # Vision mode: unbiased 4-step (0.20 s) velocity-innovation window (cancels jitter without attenuating force!)
+            dv_step = np.array([s_curr[4] - s_free[4], s_curr[5] - s_free[5]], dtype=np.float64)
+            self._dv_err_buf.append(dv_step)
+            if len(self._dv_err_buf) >= 2:
+                f_win = np.mean(self._dv_err_buf, axis=0) * inv_dt
+                f_win = np.clip(f_win, -18.0, 18.0)
+                self.f_ext = 0.55 * self.f_ext + 0.45 * f_win
             else:
                 self.f_ext *= 0.80
 
         tau_raw = float(np.clip((s_curr[6] - s_free[6]) * inv_dt, -80.0, 80.0))
-        self.tau_ext = 0.65 * self.tau_ext + 0.35 * tau_raw
+        self.tau_ext = 0.60 * self.tau_ext + 0.40 * tau_raw
+
+        # Blocked-turn & non-holonomic lateral-slide 90-deg T-bone pin detection (out-of-FOV blind spot!)
+        u_eff = apply_latency_mix(self.u_hist[-2], self.u_hist[-1], self.wm.latency_steps)
+        ta_eff = 0.5 * (float(u_eff[1]) - float(u_eff[0]))
+        sa_c, ca_c = float(s_curr[2]), float(s_curr[3])
+        vl_obs = -sa_c * float(s_curr[4]) + ca_c * float(s_curr[5])
+        vl_free = -sa_c * float(s_free[4]) + ca_c * float(s_free[5])
+        r_curr = math.hypot(float(s_curr[0]), float(s_curr[1]))
+
+        pin_side_cand = 0
+        if not opp_visible:
+            # 1) Physically blocked rotation while commanding a turn (only reliable away from center r > 0.15 m)
+            if (r_curr > 0.15 or f_thresh < 2.5) and abs(ta_eff) > 0.28 and abs(float(s_free[6])) > 2.8:
+                sgn_t = 1 if ta_eff > 0.0 else -1
+                if float(s_curr[6]) * sgn_t < 0.38 * abs(float(s_free[6])):
+                    pin_side_cand = sgn_t
+            # 2) Non-holonomic lateral slide (diff-drive cannot slide sideways > 0.22 m/s on its own!)
+            if pin_side_cand == 0 and abs(vl_obs - vl_free) > 0.18 and abs(vl_obs) > 0.20:
+                # Shoved right (vl_obs < 0) => opponent pinning our LEFT (+1); shoved left => RIGHT (-1)
+                pin_side_cand = 1 if vl_obs < 0.0 else -1
+
+        if pin_side_cand != 0:
+            if pin_side_cand == self._pin_side:
+                self._pin_streak += 1
+            else:
+                self._pin_side = pin_side_cand
+                self._pin_streak = 1
+        else:
+            self._pin_streak = max(0, self._pin_streak - 1)
+            if self._pin_streak == 0:
+                self._pin_side = 0
 
         f_mag = float(math.hypot(self.f_ext[0], self.f_ext[1]))
-        clean_spin = (abs(float(s_curr[6])) < 3.5) or (f_thresh < 2.5)
+        clean_spin = (abs(float(s_curr[6])) < 4.5) or (f_thresh < 2.5)
         if f_mag > f_thresh and (not opp_visible) and clean_spin:
             self._blind_streak += 1
         else:
             self._blind_streak = 0
 
-        if f_mag > f_thresh:
+        min_pin_streak = 1 if f_thresh < 2.5 else 2
+        if (not opp_visible) and self._pin_streak >= min_pin_streak and self._pin_side != 0:
+            # 90-DEG T-BONE SIDE-PIN LOCALIZATION: opponent is wedged right against our +-90 deg flank!
+            self.blind_hit = True
+            self.tbone_pin = True
+            sgn = float(self._pin_side)  # +1 = left (+90 deg), -1 = right (-90 deg)
+            # Flank unit vector in world frame: (-sa, ca) is left (+90 deg)
+            fx_side = -sgn * sa_c
+            fy_side = sgn * ca_c
+            # Slightly forward-flank (+-82 deg) at contact separation 0.21 m
+            bx_tac = float(s_curr[0] + 0.21 * fx_side + 0.03 * ca_c)
+            by_tac = float(s_curr[1] + 0.21 * fy_side + 0.03 * sa_c)
+            r_tac = math.hypot(bx_tac, by_tac)
+            if r_tac > self.ring_radius + 0.05:
+                sc = (self.ring_radius + 0.05) / r_tac
+                bx_tac *= sc
+                by_tac *= sc
+            # Opponent is facing straight into our flank (-fx_side, -fy_side)
+            push_yaw = math.atan2(-fy_side, -fx_side)
+            self.grid.update_tactile(bx_tac, by_tac, strength=0.82, sigma_tac=0.11)
+            s_curr = s_curr.copy()
+            s_curr[7] = 0.30 * s_curr[7] + 0.70 * bx_tac
+            s_curr[8] = 0.30 * s_curr[8] + 0.70 * by_tac
+            s_curr[9] = math.sin(push_yaw)
+            s_curr[10] = math.cos(push_yaw)
+            s_curr[11] = 0.45 * s_curr[11] + 0.55 * s_curr[4]
+            s_curr[12] = 0.45 * s_curr[12] + 0.55 * s_curr[5]
+            self.online.opp_charge = float(min(0.95, 0.80 * self.online.opp_charge + 0.20 * 0.90))
+            # Inform the differentiable WM that turning toward sgn while in contact is physically jammed!
+            self.online.yaw_block = float(np.clip(0.30 * self.online.yaw_block + 0.70 * sgn, -1.0, 1.0))
+        else:
+            # Decay yaw_block fast once opponent is visible again or we rotate freely;
+            # hold smoothly (~0.3 s) while sprinting straight off the pinning ram to avoid oscillation!
+            dist_ob = math.hypot(float(s_curr[7] - s_curr[0]), float(s_curr[8] - s_curr[1]))
+            free_rot = (self.online.yaw_block != 0.0) and (float(s_curr[6]) * self.online.yaw_block > 3.5)
+            if opp_visible or free_rot or dist_ob > 0.32:
+                self.online.yaw_block *= 0.50
+            else:
+                self.online.yaw_block *= 0.92
+            if abs(self.online.yaw_block) < 0.05:
+                self.online.yaw_block = 0.0
+
+        if (not self.tbone_pin) and f_mag > f_thresh:
             ux = float(self.f_ext[0]) / f_mag
             uy = float(self.f_ext[1]) / f_mag
             push_yaw = math.atan2(uy, ux)
@@ -397,13 +477,13 @@ class SumoBeliefObserver:
                     bx_tac *= sc
                     by_tac *= sc
 
-                strength = float(np.clip((f_mag - f_thresh) / 6.0 + 0.45, 0.45, 0.82))
+                strength = float(np.clip((f_mag - f_thresh) / 6.0 + 0.45, 0.45, 0.85))
                 self.grid.update_tactile(bx_tac, by_tac, strength=strength)
                 # Only pull opponent pose toward tactile contact when vision hasn't seen them recently
                 if self._steps_since_vis >= 3 or self.grid.certainty() < 0.55:
                     s_curr = s_curr.copy()
-                    s_curr[7] = 0.50 * s_curr[7] + 0.50 * bx_tac
-                    s_curr[8] = 0.50 * s_curr[8] + 0.50 * by_tac
+                    s_curr[7] = 0.45 * s_curr[7] + 0.55 * bx_tac
+                    s_curr[8] = 0.45 * s_curr[8] + 0.55 * by_tac
                     s_curr[9] = math.sin(push_yaw)
                     s_curr[10] = math.cos(push_yaw)
                     s_curr[11] = 0.50 * s_curr[11] + 0.50 * s_curr[4]
@@ -413,12 +493,12 @@ class SumoBeliefObserver:
                 dx = s_curr[7] - s_curr[0]
                 dy = s_curr[8] - s_curr[1]
                 dist = math.hypot(dx, dy)
-                if dist < 0.30 and dist > 1e-3:
+                if dist < 0.31 and dist > 1e-3:
                     f_push = -(self.f_ext[0] * dx + self.f_ext[1] * dy) / dist
                     va_along = (s_curr[4] * dx + s_curr[5] * dy) / dist
                     # Only infer active opponent charge when we are genuinely halted/pushed backward
                     # (pushing a heavy passive stationary block slows us down while va_along > 0!)
-                    if f_push > max(2.4, 0.75 * f_thresh) and va_along < -0.05:
+                    if f_push > max(2.4, 0.70 * f_thresh) and va_along < -0.04:
                         self.online.opp_charge = float(min(1.0, 0.80 * self.online.opp_charge + 0.20 * 0.90))
                         s_curr = s_curr.copy()
                         yb = math.atan2(s_curr[9], s_curr[10])
@@ -432,15 +512,20 @@ class SumoBeliefObserver:
     def _classify_intent(self, s_curr: np.ndarray, opp_visible: bool) -> None:
         f_mag = float(math.hypot(self.f_ext[0], self.f_ext[1]))
         dist = math.hypot(s_curr[7] - s_curr[0], s_curr[8] - s_curr[1])
-        if self.blind_hit:
+        if self.tbone_pin:
+            side = "LEFT" if self._pin_side > 0 else "RIGHT"
+            self.opp_intent = f"SIDE T-BONE PIN ({side})!"
+        elif self.blind_hit:
             self.opp_intent = f"BLIND-SIDE PUSH ({f_mag:.1f}m/s2)"
         elif self.grid.certainty() < 0.42 and not opp_visible:
             self.opp_intent = "SEARCHING (ACTIVE FOV)"
-        elif dist < 0.29 and f_mag > 2.4 and self.online.opp_resistance > 1.35:
+        elif self._stalemate_steps >= 10:
+            self.opp_intent = f"DEADLOCK BREAK ({self.online.opp_resistance:.1f}x)"
+        elif dist < 0.30 and f_mag > 2.4 and self.online.opp_resistance > 1.35:
             self.opp_intent = f"HEAVY OVERPOWER ({self.online.opp_resistance:.1f}x)"
-        elif dist < 0.29 and f_mag > 1.8:
+        elif dist < 0.30 and f_mag > 1.8:
             self.opp_intent = f"ACTIVE CLASH ({f_mag:.1f}m/s2)"
-        elif dist < 0.29:
+        elif dist < 0.30:
             self.opp_intent = "YIELDING / LIGHT"
         elif self.online.opp_charge > 0.55:
             self.opp_intent = "CHARGING IN"
@@ -456,6 +541,7 @@ class SumoBeliefObserver:
         s_meas: np.ndarray,
         trust_a: bool,
         trust_b: bool,
+        vision_mode: bool = False,
     ) -> None:
         """Update ``own_drive``, ``opp_resistance``, ``opp_charge``, ``opp_steer`` from residuals."""
         u_eff = apply_latency_mix(self.u_hist[-2], self.u_hist[-1], self.wm.latency_steps)
@@ -468,6 +554,9 @@ class SumoBeliefObserver:
         # Nose-to-nose ram contact begins around 0.275 m in MuJoCo; keep a clean free-space gap for own_drive
         in_free_space = dist > 0.30
         in_contact = dist < 0.285
+
+        # Record (ax, ay, bx, by) history for noise-immune multi-step push & stalemate velocity checks
+        self._ab_pos_hist.append((float(s_meas[0]), float(s_meas[1]), float(s_meas[7]), float(s_meas[8])))
 
         # 1. Own drive scale (battery / floor grip) strictly during free driving
         if trust_a and in_free_space:
@@ -505,28 +594,73 @@ class SumoBeliefObserver:
             elif abs(s_meas[13]) < 0.35 and math.hypot(s_meas[11], s_meas[12]) < 0.06:
                 self.online.opp_steer *= 0.90
 
-        # 3. Opponent push resistance (effective mass + grip + torque ratio) during true WM contact
+        # 3. Opponent push resistance & nose-to-nose deadlock detection across full ramp-to-ramp reach (~0.295 m)
         wm_reach = self.wm.hx + self.wm.r_pad + 2.0 * self.wm.x_off + 0.005
-        if trust_a and trust_b and dist < wm_reach and dist > 1e-3:
+        contact_reach = max(wm_reach, 0.295)
+        if trust_a and trust_b and dist < contact_reach and dist > 1e-3:
             nx, ny = dx / dist, dy / dist  # unit vector from A toward B
             va_pred_n = s_pred[4] * nx + s_pred[5] * ny
-            va_obs_n = s_meas[4] * nx + s_meas[5] * ny
             vb_pred_n = s_pred[11] * nx + s_pred[12] * ny
-            vb_obs_n = s_meas[11] * nx + s_meas[12] * ny
             push_intent = fa * (s_meas[3] * nx + s_meas[2] * ny)
-            # Only raise resistance when genuinely stalled or pushed backward (not on first closing impact!)
-            if (push_intent > 0.25 and vb_obs_n < 0.20) or (va_obs_n < -0.12):
-                res = (vb_pred_n - vb_obs_n) + 0.7 * (va_pred_n - va_obs_n)
-                step_scale = math.exp(float(np.clip(0.45 * res, -0.14, 0.18)))
-                self.online.opp_resistance = float(np.clip(self.online.opp_resistance * step_scale, 0.45, 2.6))
-            elif push_intent > 0.25 and vb_obs_n > 0.30:
-                # Opponent is yielding easily -> lower resistance!
-                self.online.opp_resistance = float(np.clip(self.online.opp_resistance * 0.94, 0.45, 2.6))
-            if va_obs_n < -0.10:
-                self.online.opp_charge = float(min(1.0, 0.75 * self.online.opp_charge + 0.25 * 0.95))
+
+            # In vision mode, use a 4-step (0.20 s) displacement window for normal push velocity!
+            # Eliminates false HEAVY OVERPOWER spikes from 1-frame close-contact ring occlusion glitches.
+            if vision_mode and len(self._ab_pos_hist) >= 4:
+                ax_w, ay_w, bx_w, by_w = self._ab_pos_hist[-4]
+                t_w = 3.0 * self.wm.dt
+                va_obs_n = ((float(s_meas[0]) - ax_w) * nx + (float(s_meas[1]) - ay_w) * ny) / t_w
+                vb_obs_n = ((float(s_meas[7]) - bx_w) * nx + (float(s_meas[8]) - by_w) * ny) / t_w
+            else:
+                va_obs_n = s_meas[4] * nx + s_meas[5] * ny
+                vb_obs_n = s_meas[11] * nx + s_meas[12] * ny
+
+            # Noise-immune 0.50 s displacement & outward-progress stalemate check (immune to 2 cm camera jitter!)
+            if push_intent > 0.40 and len(self._ab_pos_hist) >= 10:
+                ax0, ay0, bx0, by0 = self._ab_pos_hist[0]
+                disp_a = math.hypot(float(s_meas[0]) - ax0, float(s_meas[1]) - ay0)
+                disp_b = math.hypot(float(s_meas[7]) - bx0, float(s_meas[8]) - by0)
+                rb_gain = math.hypot(float(s_meas[7]), float(s_meas[8])) - math.hypot(bx0, by0)
+                if (disp_a < 0.06 and disp_b < 0.06) or (rb_gain < 0.035 and disp_b < 0.09):
+                    self._stalemate_steps += 1
+                else:
+                    self._stalemate_steps = max(0, self._stalemate_steps - 2)
+            elif push_intent <= 0.40:
+                self._stalemate_steps = max(0, self._stalemate_steps - 2)
+
+            res_trigger = (push_intent > 0.25 and vb_obs_n < 0.14) or (va_obs_n < -0.10)
+            if res_trigger:
+                self._resist_streak += 1
+            else:
+                self._resist_streak = max(0, self._resist_streak - 2)
+            min_res_streak = 4 if vision_mode else 1
+
+            if self._stalemate_steps >= 8:
+                # Persistent nose-to-nose deadlock (> 0.9 s with ~0 outward progress) -> raise resistance so planner twists/flanks!
+                self.online.opp_resistance = float(min(2.1, max(self.online.opp_resistance, 0.85 * self.online.opp_resistance + 0.15 * 2.05)))
+            elif dist < wm_reach:
+                # Inside WM contact envelope: compare observed push velocities against WM prediction
+                if res_trigger and self._resist_streak >= min_res_streak:
+                    res = (vb_pred_n - vb_obs_n) + 0.7 * (va_pred_n - va_obs_n)
+                    step_scale = math.exp(float(np.clip(0.38 * res, -0.10, 0.14)))
+                    self.online.opp_resistance = float(np.clip(self.online.opp_resistance * step_scale, 0.45, 2.5))
+                elif push_intent > 0.25 and vb_obs_n > 0.18:
+                    self.online.opp_resistance = float(np.clip(self.online.opp_resistance * 0.90, 0.45, 2.5))
+            else:
+                # Ramp-to-ramp outer zone (0.256..0.295 m): ONLY raise when actively pushed backward!
+                if va_obs_n < -0.10 and self._resist_streak >= min_res_streak:
+                    res = -va_obs_n + max(0.0, 0.16 - vb_obs_n)
+                    step_scale = math.exp(float(np.clip(0.40 * res, 0.0, 0.15)))
+                    self.online.opp_resistance = float(np.clip(self.online.opp_resistance * step_scale, 0.45, 2.5))
+                elif push_intent > 0.25 and vb_obs_n > 0.18:
+                    self.online.opp_resistance = float(np.clip(self.online.opp_resistance * 0.92, 0.45, 2.5))
+
+            if va_obs_n < -0.10 and self._resist_streak >= min_res_streak:
+                self.online.opp_charge = float(min(1.0, 0.78 * self.online.opp_charge + 0.22 * 0.95))
         elif in_free_space:
+            self._stalemate_steps = 0
+            self._resist_streak = 0
             # Gently relax transient contact spikes back toward neutral when clearly separated
-            self.online.opp_resistance = 0.985 * self.online.opp_resistance + 0.015 * 1.0
+            self.online.opp_resistance = 0.980 * self.online.opp_resistance + 0.020 * 1.0
 
     def update_from_ego(self, obs: EgoObservation) -> np.ndarray:
         """Fuse a single-frame Ego-Encoder prediction into the 14D state & 2D belief grid."""
@@ -584,38 +718,65 @@ class SumoBeliefObserver:
         avx, avy, ava = float(s_pred[4]), float(s_pred[5]), float(s_pred[6])
 
         # 2. Update Bot A using rotation-invariant arena-center vector c_ego
+        # Away from center (r > 0.14 m), circular ring symmetry directly observes (r_meas, phi_ego = ang_pos - yaw_a),
+        # NOT world azimuth. Decomposing radial + heading updates prevents blocked-turn yaw_err from leaking into
+        # a hallucinated tangential orbit around the arena!
+        # Also down-weight & Huber-clamp c_ego when a close front opponent occludes the front ring arc!
+        ring_trust = 1.0
+        if p_vis >= 0.5 and obs.dx_b < 0.34 and abs(obs.dy_b) < 0.18:
+            d_occ = math.hypot(obs.dx_b, obs.dy_b)
+            ring_trust = float(np.clip((d_occ - 0.16) / 0.18, 0.45, 1.0))
+
         if p_ring > 0.25:
             r_pred = math.hypot(ax_p, ay_p)
-            r_meas = math.hypot(obs.cx_ego, obs.cy_ego)
-            # Recover large unmodeled collision spins when away from dead center
-            if r_pred > 0.16 and r_meas > 0.16 and p_ring > 0.45:
-                ang_pos = math.atan2(ay_p, ax_p)
+            r_meas = min(math.hypot(obs.cx_ego, obs.cy_ego), self.ring_radius + 0.10)
+            w_polar = float(np.clip((min(r_pred, r_meas) - 0.10) / 0.12, 0.0, 1.0))
+
+            ang_pos = math.atan2(ay_p, ax_p) if r_pred > 1e-4 else 0.0
+            if w_polar > 0.0 and p_ring > 0.35:
                 phi_ego = math.atan2(-obs.cy_ego, -obs.cx_ego)
                 yaw_ring = _wrap_angle(ang_pos - phi_ego)
-                yaw_err = _wrap_angle(yaw_ring - yaw_a)
-                yaw_a = _wrap_angle(yaw_a + 0.30 * p_ring * yaw_err)
+                yaw_err = float(np.clip(_wrap_angle(yaw_ring - yaw_a), -0.45, 0.45))
+                yaw_gain = 0.78 * w_polar * p_ring * ring_trust
+                yaw_a = _wrap_angle(yaw_a + yaw_gain * yaw_err)
 
             ca, sa = math.cos(yaw_a), math.sin(yaw_a)
-            ax_m = -(ca * obs.cx_ego - sa * obs.cy_ego)
-            ay_m = -(sa * obs.cx_ego + ca * obs.cy_ego)
-            r_m = math.hypot(ax_m, ay_m)
-            if r_m > self.ring_radius + 0.10:
-                sc = (self.ring_radius + 0.10) / r_m
-                ax_m *= sc
-                ay_m *= sc
+            ax_cart = -(ca * obs.cx_ego - sa * obs.cy_ego)
+            ay_cart = -(sa * obs.cx_ego + ca * obs.cy_ego)
+            r_c = math.hypot(ax_cart, ay_cart)
+            if r_c > self.ring_radius + 0.10:
+                sc = (self.ring_radius + 0.10) / r_c
+                ax_cart *= sc
+                ay_cart *= sc
+            ax_rad = r_meas * math.cos(ang_pos)
+            ay_rad = r_meas * math.sin(ang_pos)
+            ax_m = (1.0 - w_polar) * ax_cart + w_polar * ax_rad
+            ay_m = (1.0 - w_polar) * ay_cart + w_polar * ay_rad
 
-            alpha_a = 0.55 * p_ring
+            # Huber innovation gate: clamps 1-frame 14-19 cm occlusion spikes while keeping sustained push tracking sharp!
+            ix, iy = ax_m - ax_p, ay_m - ay_p
+            inorm = math.hypot(ix, iy)
+            max_innov = 0.050
+            if inorm > max_innov:
+                sc_i = max_innov / inorm
+                ax_m = ax_p + ix * sc_i
+                ay_m = ay_p + iy * sc_i
+
+            # Keep position correction healthy (prevents long-clash drift), but damp 1-step velocity gain (ring_trust^2)
+            # heavily during close front occlusion so 1-frame ring glitches never inject fake backward velocity!
+            alpha_a = 0.50 * p_ring * ring_trust
             ax = (1.0 - alpha_a) * ax_p + alpha_a * ax_m
             ay = (1.0 - alpha_a) * ay_p + alpha_a * ay_m
 
             if self._prev_a_xy is not None:
                 vx_m = float(np.clip((ax_m - self._prev_a_xy[0]) / dt, -2.0, 2.0))
                 vy_m = float(np.clip((ay_m - self._prev_a_xy[1]) / dt, -2.0, 2.0))
-                beta_a = 0.32 * p_ring
+                beta_a = 0.34 * p_ring * (ring_trust * ring_trust)
                 avx = (1.0 - beta_a) * avx + beta_a * vx_m
                 avy = (1.0 - beta_a) * avy + beta_a * vy_m
             wa_m = float(np.clip(_wrap_angle(yaw_a - self._prev_yaw_a) / dt, -20.0, 20.0))
-            ava = (1.0 - 0.25 * p_ring) * ava + (0.25 * p_ring) * wa_m
+            beta_w = (0.25 + 0.40 * w_polar) * p_ring * ring_trust
+            ava = (1.0 - beta_w) * ava + beta_w * wa_m
         else:
             ax, ay = ax_p, ay_p
             ca, sa = math.cos(yaw_a), math.sin(yaw_a)
@@ -683,9 +844,11 @@ class SumoBeliefObserver:
             dtype=np.float64,
         )
 
-        self._update_online_estimators(s_prev, s_pred, s_new, trust_a=(p_ring > 0.45), trust_b=trust_b)
+        self._update_online_estimators(
+            s_prev, s_pred, s_new, trust_a=(p_ring > 0.45), trust_b=trust_b, vision_mode=True
+        )
         s_new = self._infer_push_explanation(
-            s_prev, s_new, trust_a=(p_ring > 0.70), opp_visible=(p_vis >= 0.5), f_thresh=4.2, min_blind_streak=3
+            s_prev, s_new, trust_a=(p_ring > 0.55), opp_visible=(p_vis >= 0.5), f_thresh=3.8, min_blind_streak=3
         )
 
         self.state = s_new
@@ -772,10 +935,13 @@ class SumoBeliefObserver:
             "opp_resistance": self.online.opp_resistance,
             "opp_charge": self.online.opp_charge,
             "opp_steer": self.online.opp_steer,
+            "yaw_block": self.online.yaw_block,
             "f_ext": self.f_ext.copy(),
             "f_ext_mag": float(math.hypot(self.f_ext[0], self.f_ext[1])),
             "tau_ext": self.tau_ext,
             "blind_hit": self.blind_hit,
+            "tbone_pin": self.tbone_pin,
+            "stalemate_steps": self._stalemate_steps,
             "opp_intent": self.opp_intent,
             "belief_map": self.grid.to_2d_map(),
         }

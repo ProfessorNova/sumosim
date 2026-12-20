@@ -347,6 +347,31 @@ def test_wsp_belief_grid_negative_info_and_lifting() -> None:
     assert s_out[7] < 0.0  # inferred opponent behind us (-X)
 
 
+def test_wsp_tbone_pin_and_no_orbit_hallucination() -> None:
+    """Blocked turn against an out-of-FOV 90-deg T-bone pin must localize the flank without orbit drift."""
+    from sumosim.wsp_belief import EgoObservation, SumoBeliefObserver
+
+    obs = SumoBeliefObserver()
+    obs.reset()
+    # Bot pinned stationary at (0.35, 0.0) facing +X (c_ego = (-0.35, 0.0)) while trying hard to spin LEFT (+yaw)
+    ego_pinned = EgoObservation(
+        cx_ego=-0.35, cy_ego=0.0, p_ring=0.98, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
+    )
+    obs.update_from_ego(ego_pinned)
+    for _ in range(8):
+        obs.record_action(np.array([-0.9, 0.9], dtype=np.float64))  # strong CCW left turn command
+        s = obs.update_from_ego(ego_pinned)
+
+    diag = obs.diagnostics()
+    # Must NOT hallucinate high speed or high spin rate while physically frozen!
+    assert abs(s[6]) < 2.5, f"Hallucinated spin while pinned: ava={s[6]:.2f}"
+    assert np.hypot(s[4], s[5]) < 0.35, f"Hallucinated orbit velocity while pinned: v={s[4:6]}"
+    # Must detect 90-deg LEFT T-bone pin and localize opponent on our +Y (left) flank!
+    assert diag["tbone_pin"] is True and diag["blind_hit"] is True
+    assert "T-BONE PIN (LEFT)" in diag["opp_intent"]
+    assert s[8] - s[1] > 0.12, f"Expected inferred opponent on LEFT (+Y) flank, got dy={s[8] - s[1]:.3f}"
+
+
 def test_wsp_encoder_architecture_and_export(tmp_path: Path) -> None:
     import torch
 

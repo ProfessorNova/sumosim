@@ -151,6 +151,14 @@ class WspSumoPlanner:
                 [[-0.6, -1.5], [0.8, -1.2], [1.4, 1.2], [1.5, 1.5], [1.5, 1.5]],       # edge reverse-escape right
                 [[-0.7, 0.7], [-0.7, 0.7], [-0.7, 0.7], [-0.6, 0.6], [-0.5, 0.5]],     # steady CCW search sweep
                 [[0.7, -0.7], [0.7, -0.7], [0.7, -0.7], [0.6, -0.6], [0.5, -0.5]],     # steady CW search sweep
+                [[-1.5, 1.5], [-1.5, 1.5], [-1.2, 1.2], [1.0, 1.5], [1.6, 1.6]],       # fast 180-deg snap-spin CCW -> charge
+                [[1.5, -1.5], [1.5, -1.5], [1.2, -1.2], [1.5, 1.0], [1.6, 1.6]],       # fast 180-deg snap-spin CW -> charge
+                [[1.6, 1.6], [1.6, 1.6], [-1.5, 1.5], [1.4, 1.6], [1.6, 1.6]],         # T-bone forward break-free -> whip left
+                [[1.6, 1.6], [1.6, 1.6], [1.5, -1.5], [1.6, 1.4], [1.6, 1.6]],         # T-bone forward break-free -> whip right
+                [[-1.6, -1.6], [-1.6, -1.6], [-1.5, 1.5], [1.4, 1.6], [1.6, 1.6]],     # T-bone reverse break-free -> whip left
+                [[-1.6, -1.6], [-1.6, -1.6], [1.5, -1.5], [1.6, 1.4], [1.6, 1.6]],     # T-bone reverse break-free -> whip right
+                [[1.6, 0.3], [1.6, 0.3], [0.4, 1.6], [1.6, 1.6], [1.6, 1.6]],          # asymmetric wedge-twist left (stalemate breaker)
+                [[0.3, 1.6], [0.3, 1.6], [1.6, 0.4], [1.6, 1.6], [1.6, 1.6]],          # asymmetric wedge-twist right (stalemate breaker)
                 [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],          # brake / hold
             ],
             dtype=np.float64,
@@ -239,6 +247,21 @@ class WspSumoPlanner:
             else:
                 u_eff = one_m_a * u_plan[:, k - 2, :] + alpha * u_plan[:, k - 1, :]
 
+            # Contact-gated yaw-jam constraint (smoothly unlocks steering once Bot A breaks past d > 0.30 m!)
+            yb = float(online.yaw_block)
+            j_unjam = 0.0
+            if abs(yb) > 1e-4:
+                sgn_yb = 1.0 if yb > 0.0 else -1.0
+                mag_yb = abs(yb)
+                d_pin = np.sqrt((s[:, 0] - s[:, 7]) ** 2 + (s[:, 1] - s[:, 8]) ** 2 + 1e-4)
+                pin_gate = _sigmoid_arr(35.0 * (0.30 - d_pin))
+                fa_k = 0.5 * (u_eff[:, 0] + u_eff[:, 1])
+                ta_k = 0.5 * (u_eff[:, 1] - u_eff[:, 0])
+                sp_tb = _softplus_arr(8.0 * sgn_yb * ta_k) / 8.0
+                ta_mod = ta_k * (1.0 - 0.78 * mag_yb * pin_gate) - sgn_yb * 0.20 * mag_yb * pin_gate * sp_tb
+                u_eff = np.stack([fa_k - ta_mod, fa_k + ta_mod], axis=-1)
+                j_unjam = 4.5 * mag_yb * pin_gate
+
             u_b = predict_opp_action_batch(s, a_lag2, online.opp_charge, online.opp_steer, cfg.ring_radius)
             a_curr = s[:, :2].copy()
             s = wm_step_numpy_batch(
@@ -300,7 +323,9 @@ class WspSumoPlanner:
                 dy_g = gy - ay[:, None]
                 d_g = np.sqrt(dx_g * dx_g + dy_g * dy_g + 1e-4)
                 cos_g = (ca[:, None] * dx_g + sa[:, None] * dy_g) / d_g
-                vis = _sigmoid_arr(8.0 * (cos_g - 0.55)) * _sigmoid_arr(15.0 * (d_g - 0.14))
+                sig_g = _sigmoid_arr(8.0 * (cos_g - 0.55))
+                s1 = 0.175 * (1.0 + cos_g) + 0.65 * sig_g
+                vis = s1 * _sigmoid_arr(15.0 * (d_g - 0.14))
                 ig = np.sum(gp * vis, axis=1)
                 j_epi = -cfg.w_epistemic * unc * self._epi_scale * ig
 
@@ -310,7 +335,7 @@ class WspSumoPlanner:
             j_act = cfg.w_du * (du[:, 0] ** 2 + du[:, 1] ** 2) + cfg.w_u * (uk[:, 0] ** 2 + uk[:, 1] ** 2)
             u_prev_cmd = uk
 
-            total += tw * (j_safe + j_prag + j_epi) + j_act
+            total += tw * (j_safe + j_prag + j_epi + j_unjam) + j_act
 
         return total
 
@@ -578,7 +603,25 @@ class WspSumoPlanner:
             )
 
             fa = 0.5 * (ua_l + ua_r)
-            ta = 0.5 * (ua_r - ua_l)
+            ta_raw = 0.5 * (ua_r - ua_l)
+            yb = float(online.yaw_block)
+            j_unjam_k = 0.0
+            if abs(yb) > 1e-4:
+                sgn_yb = 1.0 if yb > 0.0 else -1.0
+                mag_yb = abs(yb)
+                dx_pin = ax - bx
+                dy_pin = ay - by
+                d_pin = math.sqrt(dx_pin * dx_pin + dy_pin * dy_pin + 1e-4)
+                pin_gate = _sigmoid_s(35.0 * (0.30 - d_pin))
+                z_tb = 8.0 * sgn_yb * ta_raw
+                sp_tb = _softplus_s(z_tb) / 8.0
+                sig_tb = _sigmoid_s(z_tb)
+                ta = ta_raw * (1.0 - 0.78 * mag_yb * pin_gate) - sgn_yb * 0.20 * mag_yb * pin_gate * sp_tb
+                j_unjam_k = 4.5 * mag_yb * pin_gate
+                pin_cache = (sgn_yb, mag_yb, ta_raw, dx_pin, dy_pin, d_pin, pin_gate, sp_tb, sig_tb)
+            else:
+                ta = ta_raw
+                pin_cache = None
             fb = 0.5 * (ub_l + ub_r)
             tb = 0.5 * (ub_r - ub_l)
 
@@ -723,17 +766,18 @@ class WspSumoPlanner:
                 dy_g = gy_arr - ay
                 d_g = np.sqrt(dx_g * dx_g + dy_g * dy_g + 1e-4)
                 cos_g = (ca * dx_g + sa * dy_g) / d_g
-                s1 = _sigmoid_arr(8.0 * (cos_g - 0.55))
+                sig_g = _sigmoid_arr(8.0 * (cos_g - 0.55))
+                s1 = 0.175 * (1.0 + cos_g) + 0.65 * sig_g
                 s2 = _sigmoid_arr(15.0 * (d_g - 0.14))
                 vis = s1 * s2
                 j_epi = -cfg.w_epistemic * unc * self._epi_scale * float(np.dot(grid_p, vis))
-                epi_cache = (dx_g, dy_g, d_g, cos_g, s1, s2)
+                epi_cache = (dx_g, dy_g, d_g, cos_g, sig_g, s1, s2)
 
             uk_l, uk_r = float(u_plan[k, 0]), float(u_plan[k, 1])
             du_l = uk_l - u_prev_l
             du_r = uk_r - u_prev_r
             j_act = cfg.w_du * (du_l * du_l + du_r * du_r) + cfg.w_u * (uk_l * uk_l + uk_r * uk_r)
-            cost += tw * (j_safe + j_prag + j_epi) + j_act
+            cost += tw * (j_safe + j_prag + j_epi + j_unjam_k) + j_act
             u_prev_l, u_prev_r = uk_l, uk_r
 
             cost_cache = (
@@ -742,7 +786,7 @@ class WspSumoPlanner:
                 rb_s, ex_atk, ey_atk, d_atk, dab_x, dab_y, d_ab, cos_face,
                 epi_cache, du_l, du_r, uk_l, uk_r,
             )
-            step_tape.append((opp_cache, sub_caches, cost_cache))
+            step_tape.append((opp_cache, pin_cache, sub_caches, cost_cache))
 
         # --------------------------------------------------------------
         # Reverse-mode BPTT pass (k = H-1 down to 0)
@@ -755,7 +799,7 @@ class WspSumoPlanner:
         g_aim_prev2_x = g_aim_prev2_y = 0.0
 
         for k in range(H - 1, -1, -1):
-            opp_cache, sub_caches, cost_cache = step_tape[k]
+            opp_cache, pin_cache, sub_caches, cost_cache = step_tape[k]
             (
                 ax_e, ay_e, sa_e, ca_e, avx_e, avy_e, bx_e, by_e, ra, v_out, sig_vo, pen_out, sig_out, pen_ed, sig_ed,
                 rb, sig_br, dom_s, dom, j_push_raw, pen_po, sig_po, pen_pe, sig_pe,
@@ -832,10 +876,10 @@ class WspSumoPlanner:
 
             # 3. Epistemic FoV Active-Inference grads
             if epi_cache is not None:
-                dx_g, dy_g, d_g, cos_g, s1, s2 = epi_cache
+                dx_g, dy_g, d_g, cos_g, sig_g, s1, s2 = epi_cache
                 w_e = -cfg.w_epistemic * unc * self._epi_scale * tw
                 g_vis = w_e * grid_p
-                g_cos = g_vis * s2 * 8.0 * s1 * (1.0 - s1)
+                g_cos = g_vis * s2 * (0.175 + 5.2 * sig_g * (1.0 - sig_g))
                 g_dg = g_vis * s1 * 15.0 * s2 * (1.0 - s2)
 
                 inv_dg = 1.0 / d_g
@@ -1016,6 +1060,18 @@ class WspSumoPlanner:
             g_by -= g_ody
             g_aim_prev1_x, g_aim_prev1_y = g_odx, g_ody
 
+            # Reverse contact-gated yaw-jam & unjam-mobility cost -> ta_raw & (ax, ay, bx, by)
+            if pin_cache is not None:
+                sgn_yb, mag_yb, ta_raw_k, dx_pin, dy_pin, d_pin, pin_gate, sp_tb, sig_tb = pin_cache
+                g_pin_gate = -(0.78 * ta_raw_k + sgn_yb * 0.20 * sp_tb) * mag_yb * g_ta + 4.5 * mag_yb * tw
+                g_dpin = -35.0 * pin_gate * (1.0 - pin_gate) * g_pin_gate
+                inv_dp = 1.0 / d_pin
+                g_ax += g_dpin * (dx_pin * inv_dp)
+                g_ay += g_dpin * (dy_pin * inv_dp)
+                g_bx -= g_dpin * (dx_pin * inv_dp)
+                g_by -= g_dpin * (dy_pin * inv_dp)
+                g_ta = g_ta * (1.0 - mag_yb * pin_gate * (0.78 + 0.20 * sig_tb))
+
             # Reverse motor latency: u_eff[k] -> u_plan[k-1], u_plan[k-2]
             g_ual = 0.5 * (g_fa - g_ta)
             g_uar = 0.5 * (g_fa + g_ta)
@@ -1192,6 +1248,17 @@ class WspSumoPlanner:
                 u_eff = one_m_a * u_prev1[None, :] + alpha * u_plan[:, 0, :]
             else:
                 u_eff = one_m_a * u_plan[:, k - 2, :] + alpha * u_plan[:, k - 1, :]
+            yb = float(online.yaw_block)
+            if abs(yb) > 1e-4:
+                sgn_yb = 1.0 if yb > 0.0 else -1.0
+                mag_yb = abs(yb)
+                d_pin = np.sqrt((s[:, 0] - s[:, 7]) ** 2 + (s[:, 1] - s[:, 8]) ** 2 + 1e-4)
+                pin_gate = _sigmoid_arr(35.0 * (0.30 - d_pin))
+                fa_k = 0.5 * (u_eff[:, 0] + u_eff[:, 1])
+                ta_k = 0.5 * (u_eff[:, 1] - u_eff[:, 0])
+                sp_tb = _softplus_arr(8.0 * sgn_yb * ta_k) / 8.0
+                ta_mod = ta_k * (1.0 - 0.78 * mag_yb * pin_gate) - sgn_yb * 0.20 * mag_yb * pin_gate * sp_tb
+                u_eff = np.stack([fa_k - ta_mod, fa_k + ta_mod], axis=-1)
             u_b = predict_opp_action_batch(s, a_lag2, online.opp_charge, online.opp_steer, self.cfg.ring_radius)
             a_curr = s[:, :2].copy()
             s = wm_step_numpy_batch(
@@ -1239,7 +1306,9 @@ def run_grad_check(wm_params: WmParams | None = None, eps: float = 1e-6, seed: i
     u_prev1 = np.array([0.7, 0.5], dtype=np.float64)
     a_hist2 = np.array([-0.19, 0.03], dtype=np.float64)
     a_hist1 = np.array([-0.16, 0.035], dtype=np.float64)
-    online = OnlineEstimate(own_drive=1.08, opp_drive=0.95, opp_resistance=1.65, opp_charge=0.75, opp_steer=0.70)
+    online = OnlineEstimate(
+        own_drive=1.08, opp_drive=0.95, opp_resistance=1.65, opp_charge=0.75, opp_steer=0.70, yaw_block=0.85
+    )
     z = rng.uniform(-0.9, 0.9, size=planner.cfg.n_knots * 2)
 
     # Test with partial certainty so BOTH pragmatic and epistemic terms have active gradients!
