@@ -91,10 +91,10 @@ class PlannerConfig:
     lbfgs_iters: int = 8           # Stage 2 Two-Loop L-BFGS iterations
     lbfgs_mem: int = 6
     ring_radius: float = ARENA_RADIUS
-    safe_margin: float = 0.130     # safe_r = 0.665 m (combined with outward-velocity CBF tau_cbf = 0.09 s!)
-    tau_cbf: float = 0.090         # outward radial velocity braking lookahead [s] (Control Barrier Function)
+    safe_margin: float = 0.135     # safe_r = 0.660 m (combined with outward-velocity CBF tau_cbf = 0.155 s!)
+    tau_cbf: float = 0.155         # outward radial velocity braking lookahead [s] (80ms latency + braking distance!)
     # Unified EFE weights
-    w_self_out: float = 280.0      # hard smooth CBF wall against self ring-out
+    w_self_out: float = 340.0      # hard smooth CBF wall against self ring-out (always dominates j_unjam near edge!)
     w_self_edge: float = 2.0       # steady inner-arena pull beyond r > 0.48
     w_pin: float = 16.0            # anti-pinning penalty only when pinned near our edge (r_a > 0.44 & r_a > r_b)
     w_opp_out: float = 15.0        # primary Sumo objective: push opponent outward (r_b)

@@ -371,6 +371,36 @@ def test_wsp_tbone_pin_and_no_orbit_hallucination() -> None:
     assert "T-BONE PIN (LEFT)" in diag["opp_intent"]
     assert s[8] - s[1] > 0.12, f"Expected inferred opponent on LEFT (+Y) flank, got dy={s[8] - s[1]:.3f}"
 
+    # Straight stalled push parallel to ring edge (c_ego constant, fa=+1, ta=0) must NOT orbit around the ring!
+    obs2 = SumoBeliefObserver()
+    obs2.reset()
+    # Bot at (0.0, -0.45) facing +X (tangent to ring -> center is at +Y, cy_ego = +0.45)
+    ego_tan = EgoObservation(
+        cx_ego=0.0, cy_ego=0.45, p_ring=0.98, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
+    )
+    s0 = obs2.update_from_ego(ego_tan)
+    ang0 = np.arctan2(s0[1], s0[0])
+    for _ in range(12):
+        obs2.record_action(np.array([1.0, 1.0], dtype=np.float64))
+        s = obs2.update_from_ego(ego_tan)
+    ang_drift_deg = abs(np.degrees((np.arctan2(s[1], s[0]) - ang0 + np.pi) % (2 * np.pi) - np.pi))
+    assert ang_drift_deg < 10.0, f"Hallucinated circular orbit while stalled: ang_drift={ang_drift_deg:.1f} deg"
+
+    # When white ring vanishes (p_ring=0.05) while facing outward at r > 0.50 m, r_obs must stay at edge (not drop to 0.30)!
+    obs3 = SumoBeliefObserver()
+    obs3.reset()
+    ego_edge = EgoObservation(
+        cx_ego=-0.58, cy_ego=0.0, p_ring=0.98, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
+    )
+    obs3.update_from_ego(ego_edge)
+    obs3.record_action(np.array([1.0, 1.0], dtype=np.float64))
+    # Ring drops under bumper -> encoder outputs p_ring=0.10 and corrupted c_ego=(-0.28, 0.0)
+    ego_lost = EgoObservation(
+        cx_ego=-0.28, cy_ego=0.0, p_ring=0.10, p_vis=0.0, dx_b=0.0, dy_b=0.0, sin_rel=0.0, cos_rel=1.0
+    )
+    s_edge = obs3.update_from_ego(ego_lost)
+    assert np.hypot(s_edge[0], s_edge[1]) >= 0.68, f"Expected conservative edge floor >= 0.68 m, got {np.hypot(s_edge[0], s_edge[1]):.3f}"
+
 
 def test_wsp_encoder_architecture_and_export(tmp_path: Path) -> None:
     import torch

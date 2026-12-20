@@ -382,24 +382,28 @@ class SumoBeliefObserver:
         self.tau_ext = 0.60 * self.tau_ext + 0.40 * tau_raw
 
         # Blocked-turn & non-holonomic lateral-slide 90-deg T-bone pin detection (out-of-FOV blind spot!)
+        # Strictly guarded against free-space turn-reversal inertia and high-speed floor skids!
         u_eff = apply_latency_mix(self.u_hist[-2], self.u_hist[-1], self.wm.latency_steps)
+        fa_eff = 0.5 * (float(u_eff[0]) + float(u_eff[1]))
         ta_eff = 0.5 * (float(u_eff[1]) - float(u_eff[0]))
         sa_c, ca_c = float(s_curr[2]), float(s_curr[3])
+        vf_obs = ca_c * float(s_curr[4]) + sa_c * float(s_curr[5])
         vl_obs = -sa_c * float(s_curr[4]) + ca_c * float(s_curr[5])
         vl_free = -sa_c * float(s_free[4]) + ca_c * float(s_free[5])
         r_curr = math.hypot(float(s_curr[0]), float(s_curr[1]))
 
         pin_side_cand = 0
         if not opp_visible:
-            # 1) Physically blocked rotation while commanding a turn (only reliable away from center r > 0.15 m)
-            if (r_curr > 0.15 or f_thresh < 2.5) and abs(ta_eff) > 0.28 and abs(float(s_free[6])) > 2.8:
+            # 1) Physically blocked rotation while commanding a strong turn (only when ring yaw is sharp r > 0.18 m)
+            if (r_curr > 0.18 or f_thresh < 2.5) and abs(ta_eff) > 0.38 and abs(fa_eff) < 0.65 and abs(float(s_free[6])) > 2.6:
                 sgn_t = 1 if ta_eff > 0.0 else -1
-                if float(s_curr[6]) * sgn_t < 0.38 * abs(float(s_free[6])):
+                if float(s_curr[6]) * sgn_t < 0.42 * abs(float(s_free[6])):
                     pin_side_cand = sgn_t
-            # 2) Non-holonomic lateral slide (diff-drive cannot slide sideways > 0.22 m/s on its own!)
-            if pin_side_cand == 0 and abs(vl_obs - vl_free) > 0.18 and abs(vl_obs) > 0.20:
-                # Shoved right (vl_obs < 0) => opponent pinning our LEFT (+1); shoved left => RIGHT (-1)
-                pin_side_cand = 1 if vl_obs < 0.0 else -1
+            # 2) Non-holonomic lateral shove strictly when slow & not spinning (never triggers on fast floor skids!)
+            if pin_side_cand == 0 and abs(vf_obs) < 0.30 and abs(float(s_curr[6])) < 2.5:
+                if abs(vl_obs - vl_free) > 0.24 and abs(vl_obs) > 0.26:
+                    # Shoved right (vl_obs < 0) => opponent pinning our LEFT (+1); shoved left => RIGHT (-1)
+                    pin_side_cand = 1 if vl_obs < 0.0 else -1
 
         if pin_side_cand != 0:
             if pin_side_cand == self._pin_side:
@@ -419,7 +423,7 @@ class SumoBeliefObserver:
         else:
             self._blind_streak = 0
 
-        min_pin_streak = 1 if f_thresh < 2.5 else 2
+        min_pin_streak = 1 if f_thresh < 2.5 else 3
         if (not opp_visible) and self._pin_streak >= min_pin_streak and self._pin_side != 0:
             # 90-DEG T-BONE SIDE-PIN LOCALIZATION: opponent is wedged right against our +-90 deg flank!
             self.blind_hit = True
@@ -718,27 +722,44 @@ class SumoBeliefObserver:
         avx, avy, ava = float(s_pred[4]), float(s_pred[5]), float(s_pred[6])
 
         # 2. Update Bot A using rotation-invariant arena-center vector c_ego
-        # Away from center (r > 0.14 m), circular ring symmetry directly observes (r_meas, phi_ego = ang_pos - yaw_a),
-        # NOT world azimuth. Decomposing radial + heading updates prevents blocked-turn yaw_err from leaking into
-        # a hallucinated tangential orbit around the arena!
-        # Also down-weight & Huber-clamp c_ego when a close front opponent occludes the front ring arc!
+        # Geometry of a rotationally symmetric white ring:
+        #   - When SPINNING (|ta| > |fa|): blocked-turn errors sit in yaw_a -> use polar mode
+        #     (yaw_ring = ang_pos_pred - phi_ego, ax_rad = r_meas * unit(pos_pred)) to stop spin-orbit feedback!
+        #   - When DRIVING STRAIGHT (|fa| >= |ta|): blocked-push errors sit in linear translation -> use Cartesian
+        #     (-R(yaw_a) c_ego) so a stalled tangential push NEVER invents a fake circular orbit around the ring!
+        #   - Never trust c_ego below p_ring = 0.55 (at r > 0.65 m facing outward, the white line disappears
+        #     under the front bumper and raw c_ego collapses inward to ~0.30 m!).
+        u_eff_a = apply_latency_mix(self.u_hist[-2], self.u_hist[-1], self.wm.latency_steps)
+        fa_a = 0.5 * (float(u_eff_a[0]) + float(u_eff_a[1]))
+        ta_a = 0.5 * (float(u_eff_a[1]) - float(u_eff_a[0]))
+        w_spin = float(np.clip((abs(ta_a) - 0.18) / 0.35, 0.0, 1.0))
+
         ring_trust = 1.0
         if p_vis >= 0.5 and obs.dx_b < 0.34 and abs(obs.dy_b) < 0.18:
             d_occ = math.hypot(obs.dx_b, obs.dy_b)
             ring_trust = float(np.clip((d_occ - 0.16) / 0.18, 0.45, 1.0))
 
-        if p_ring > 0.25:
+        if p_ring > 0.55:
             r_pred = math.hypot(ax_p, ay_p)
             r_meas = min(math.hypot(obs.cx_ego, obs.cy_ego), self.ring_radius + 0.10)
-            w_polar = float(np.clip((min(r_pred, r_meas) - 0.10) / 0.12, 0.0, 1.0))
+            w_rad = float(np.clip((min(r_pred, r_meas) - 0.10) / 0.12, 0.0, 1.0))
+            w_polar = w_rad * w_spin
 
             ang_pos = math.atan2(ay_p, ax_p) if r_pred > 1e-4 else 0.0
-            if w_polar > 0.0 and p_ring > 0.35:
+            if w_rad > 0.0:
                 phi_ego = math.atan2(-obs.cy_ego, -obs.cx_ego)
                 yaw_ring = _wrap_angle(ang_pos - phi_ego)
-                yaw_err = float(np.clip(_wrap_angle(yaw_ring - yaw_a), -0.45, 0.45))
-                yaw_gain = 0.78 * w_polar * p_ring * ring_trust
-                yaw_a = _wrap_angle(yaw_a + yaw_gain * yaw_err)
+                yaw_err_raw = _wrap_angle(yaw_ring - yaw_a)
+                # Deadzone: small |yaw_err| (< 15 deg) while driving straight is a stalled push (correct position,
+                # NOT heading -> zero circular orbit!). Large |yaw_err| (> 15 deg) is a true heading mismatch -> snap yaw!
+                w_large = float(np.clip((abs(yaw_err_raw) - 0.26) / 0.24, 0.0, 1.0))
+                w_yaw = max(w_spin, w_large)
+                if w_yaw > 0.0:
+                    max_ye = 0.45 + 0.55 * w_large
+                    yaw_err = float(np.clip(yaw_err_raw, -max_ye, max_ye))
+                    yaw_gain = 0.78 * w_rad * w_yaw * p_ring * ring_trust
+                    yaw_a = _wrap_angle(yaw_a + yaw_gain * yaw_err)
+                w_polar = w_rad * w_yaw
 
             ca, sa = math.cos(yaw_a), math.sin(yaw_a)
             ax_cart = -(ca * obs.cx_ego - sa * obs.cy_ego)
@@ -756,7 +777,7 @@ class SumoBeliefObserver:
             # Huber innovation gate: clamps 1-frame 14-19 cm occlusion spikes while keeping sustained push tracking sharp!
             ix, iy = ax_m - ax_p, ay_m - ay_p
             inorm = math.hypot(ix, iy)
-            max_innov = 0.050
+            max_innov = 0.060
             if inorm > max_innov:
                 sc_i = max_innov / inorm
                 ax_m = ax_p + ix * sc_i
@@ -764,7 +785,7 @@ class SumoBeliefObserver:
 
             # Keep position correction healthy (prevents long-clash drift), but damp 1-step velocity gain (ring_trust^2)
             # heavily during close front occlusion so 1-frame ring glitches never inject fake backward velocity!
-            alpha_a = 0.50 * p_ring * ring_trust
+            alpha_a = 0.52 * p_ring * max(ring_trust, 0.65)
             ax = (1.0 - alpha_a) * ax_p + alpha_a * ax_m
             ay = (1.0 - alpha_a) * ay_p + alpha_a * ay_m
 
@@ -775,17 +796,17 @@ class SumoBeliefObserver:
                 avx = (1.0 - beta_a) * avx + beta_a * vx_m
                 avy = (1.0 - beta_a) * avy + beta_a * vy_m
             wa_m = float(np.clip(_wrap_angle(yaw_a - self._prev_yaw_a) / dt, -20.0, 20.0))
-            beta_w = (0.25 + 0.40 * w_polar) * p_ring * ring_trust
+            beta_w = (0.22 + 0.45 * w_polar) * p_ring * ring_trust
             ava = (1.0 - beta_w) * ava + beta_w * wa_m
         else:
             ax, ay = ax_p, ay_p
             ca, sa = math.cos(yaw_a), math.sin(yaw_a)
-            # Negative ring info: if the white ring vanished while near the edge facing outward,
-            # the line has just passed under our front wheels -> conservatively inflate r_a so we brake!
+            # Negative ring info: if the white ring vanished while away from center facing outward,
+            # the white line just passed underneath our front bumper (r >= 0.66 m) -> inflate r_a so CBF brakes NOW!
             r_p = math.hypot(ax, ay)
             facing_out = (ax * ca + ay * sa) / max(r_p, 1e-4)
-            if p_ring < 0.30 and r_p > 0.48 and facing_out > 0.35 and p_vis < 0.5:
-                r_floor = max(r_p, 0.67)
+            if p_ring < 0.50 and r_p > 0.44 and facing_out > 0.25 and p_vis < 0.5:
+                r_floor = max(r_p, 0.69)
                 sc = r_floor / max(r_p, 1e-4)
                 ax *= sc
                 ay *= sc
@@ -848,7 +869,7 @@ class SumoBeliefObserver:
             s_prev, s_pred, s_new, trust_a=(p_ring > 0.45), trust_b=trust_b, vision_mode=True
         )
         s_new = self._infer_push_explanation(
-            s_prev, s_new, trust_a=(p_ring > 0.55), opp_visible=(p_vis >= 0.5), f_thresh=3.8, min_blind_streak=3
+            s_prev, s_new, trust_a=(p_ring > 0.65), opp_visible=(p_vis >= 0.5), f_thresh=3.8, min_blind_streak=3
         )
 
         self.state = s_new
